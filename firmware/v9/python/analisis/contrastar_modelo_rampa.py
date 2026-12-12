@@ -448,6 +448,29 @@ def tabla_parametros(ax, modelos, metricas, hinf, libre, estado):
     fig.text(0.06, 0.012, estado, fontsize=9.5, color=TINTA, va="top", fontweight="bold")
 
 
+def graficar_simple(t, ang, e, m, th, rms):
+    """Una sola gráfica para el informe: ángulo medido en los escalones vs el modelo ajustado."""
+    fig, ax = plt.subplots(figsize=(10, 4.6))
+    ax.plot(t, ang, color=TINTA, lw=1.6, label="medido")
+    ax.plot(t, th, color=COLORES[0], lw=1.4, label=m["nombre"])
+    for _, f in e.iterrows():                 # % PWM de cada escalón, al pie del panel
+        ax.text((f["t0"] + f["t1"]) / 2, 0.02, f"{f['pwm']:g}", transform=ax.get_xaxis_transform(),
+                ha="center", va="bottom", fontsize=7, color=TINTA2)
+    tm = f"τm = {1e3 * m['tau_m']:.0f} ms" if m["tau_m"] > 0 else "sin τm"
+    ax.set_title(f"Escalones de PWM: medido vs {m['nombre']}   (RMS {rms:.2f}°; números abajo: % PWM)",
+                 fontsize=10.5, color=TINTA, loc="left")
+    ax.text(0.0, -0.2, f"mgl = {1e3 * m['mgl']:.2f} mN·m,  b = {m['b']:.2e} N·m·s/rad,  Tc = {1e3 * m['tc']:.2f} mN·m,  "
+            f"{tm},  θd = {1e3 * m['retardo']:.0f} ms,  K = {m['k']:.6f} N·m/V,  V_DZ = {m['v_dz']:.4f} V,  "
+            f"J = {m['J']:.4e} kg·m²", transform=ax.transAxes, fontsize=8.5, color=TINTA2, va="top")
+    ax.set_xlabel("t [s]")
+    ax.set_ylabel("ángulo [°]")
+    ax.set_xlim(t[0], t[-1])
+    ax.legend(loc="upper left", fontsize=9, frameon=False)
+    estilo(ax)
+    fig.tight_layout()
+    return fig
+
+
 def graficar(nombre, t, ang, pwm, sims, e, mp, modelos, vueltas, metricas, estado, hinf, libre):
     fig = plt.figure(figsize=(16, 15.5))
     g = fig.add_gridspec(4, 2, height_ratios=[2.2, 1, 2.2, 2.4], hspace=0.42, wspace=0.22)
@@ -599,7 +622,7 @@ def main():
                     help="escribir K y V_DZ del modelo estático en el firmware (muestra el diff y pide confirmación)")
     ap.add_argument("--si", action="store_true", help="con --actualizar: no preguntar")
     ap.add_argument("--forzar", action="store_true", help="con --actualizar: escribir aunque fallen las comprobaciones")
-    ap.add_argument("--guardar", action="store_true", help="guardar PNG y PDF en telemetria/graficas")
+    ap.add_argument("--guardar", action="store_true", help="guardar la figura completa (PNG) y un PDF por modelo dinámico en telemetria/graficas")
     ap.add_argument("--sin-ventana", action="store_true")
     args = ap.parse_args()
 
@@ -709,8 +732,16 @@ def main():
         os.makedirs(DIR_GRAFICAS, exist_ok=True)
         base = os.path.join(DIR_GRAFICAS, f"contraste_modelo_{os.path.splitext(nombre)[0]}")
         fig.savefig(base + ".png", dpi=130, bbox_inches="tight")
-        fig.savefig(base + ".pdf", bbox_inches="tight")          # vectorial, para el informe
-        print(f"\nGuardado {base}.png y .pdf")
+        print(f"\nGuardado {base}.png (figura completa)")
+        # PDF para el informe: solo los escalones medidos vs cada modelo ajustado con dinámica
+        for m, th in zip(modelos, sims):
+            if m["clave"] not in ("dinamico", "sin_tau_m"):
+                continue
+            fs = graficar_simple(t, ang, e, m, th, metricas[m["nombre"]]["rms"][0])
+            ruta_pdf = f"{base}_{m['clave']}.pdf"
+            fs.savefig(ruta_pdf, bbox_inches="tight")
+            plt.close(fs)
+            print(f"Guardado {ruta_pdf}")
     if not args.sin_ventana:
         plt.show()
 
