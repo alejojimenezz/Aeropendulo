@@ -20,7 +20,8 @@ Uso:
 
 Escribe:
     mainSystem/plantController.cpp   _kTorque, _vDeadZone (+ comentarios del ensayo, % PWM y TORQUE_SAT)
-    python/visualizador.py, python/visualizar_experimento.py, python/analisis/simular_pid.py
+    python/visualizador.py, python/visualizar_experimento.py, python/analisis/simular_pid.py,
+    python/analisis/analizar_pruebas.py
                                      (copias de K_TORQUE / V_DZ, para que las graficas sigan al firmware)
 """
 import argparse
@@ -163,14 +164,16 @@ def sustituir_valor(texto, prefijo, nuevo, archivo, comentario=None):
     return sustituir(texto, patron, repl, archivo)
 
 
-def cambios_firmware(texto, k, v0, rmse, v_alim, nombre_csv, cmd):
+def cambios_firmware(texto, k, v0, rmse, v_alim, nombre_csv, cmd,
+                     metodo="la rampa", generador="actualizar_torque2voltage.py"):
     tau_sat = k * (v_alim - v0)
+    # Reemplaza el comentario del modelo del motor (la linea de cabecera y las de comentario que la sigan)
     texto = sustituir(
         texto,
-        r"^([ \t]*)// Modelo del motor \(tension -> torque\).*\n[ \t]*//.*RMSE.*$",
-        rf"\g<1>// Modelo del motor (tension -> torque), identificado con la rampa {cmd}\n"
-        rf"\g<1>// (telemetria/experimentos/{nombre_csv}). RMSE = {rmse * 1e3:.2f} mN m.\n"
-        rf"\g<1>// Generado por python/analisis/actualizar_torque2voltage.py",
+        r"^([ \t]*)// Modelo del motor \(tension -> torque\).*(?:\n[ \t]*//.*)*$",
+        lambda m: (f"{m.group(1)}// Modelo del motor (tension -> torque), identificado con {metodo} {cmd}\n"
+                   f"{m.group(1)}// (telemetria/experimentos/{nombre_csv}). RMSE = {rmse * 1e3:.2f} mN m.\n"
+                   f"{m.group(1)}// Generado por python/analisis/{generador}"),
         FIRMWARE)
     # si ya habia una linea "Generado por ..." de una ejecucion anterior, se queda solo una
     texto = re.sub(r"(// Generado por python/analisis/actualizar_torque2voltage\.py\n)"
@@ -188,11 +191,12 @@ def cambios_python(k, v0):
     vis = os.path.join(DIR_PYTHON, "visualizador.py")
     exp = os.path.join(DIR_PYTHON, "visualizar_experimento.py")
     sim = os.path.join(DIR_SCRIPT, "simular_pid.py")
+    pru = os.path.join(DIR_SCRIPT, "analizar_pruebas.py")
     ks, v0s = f"{k:.6f}", f"{v0:.4f}"
+    patron_sat = r"^(TORQUE_SAT\s*=\s*)[0-9.eE]+(\s*\*\s*\(\s*[0-9.]+\s*-\s*)[0-9.eE]+(\s*\))"
     return [
-        (vis, lambda t: sustituir(
-            t, r"^(TORQUE_SAT\s*=\s*)[0-9.eE]+(\s*\*\s*\(\s*[0-9.]+\s*-\s*)[0-9.eE]+(\s*\))",
-            rf"\g<1>{ks}\g<2>{v0s}\g<3>", vis)),
+        (vis, lambda t: sustituir(t, patron_sat, rf"\g<1>{ks}\g<2>{v0s}\g<3>", vis)),
+        (pru, lambda t: sustituir(t, patron_sat, rf"\g<1>{ks}\g<2>{v0s}\g<3>", pru)),
         (exp, lambda t: sustituir_valor(t, r"^K_TORQUE\s*=\s*", ks, exp)),
         (exp, lambda t: sustituir_valor(t, r"^V_DZ\s*=\s*", v0s, exp)),
         (sim, lambda t: sustituir_valor(t, r"^K_TORQUE\s*=\s*", ks, sim)),

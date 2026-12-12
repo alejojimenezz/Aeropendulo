@@ -37,7 +37,7 @@ SALTO_MAX_S = 2.0             # salto de timestamp mayor que esto = discontinuid
 
 # Constantes del firmware (plantController.cpp)
 MGL = 0.0107
-TORQUE_SAT = 0.004789 * (5.3 - 0.7107)
+TORQUE_SAT = 0.003663 * (5.3 - 0.4562)
 
 NOMBRES_ESTADO = {0: "—", 1: "escalón", 2: "rampa", 3: "rampa desc.", 4: "rampa asc/desc", 5: "secuencia F"}
 

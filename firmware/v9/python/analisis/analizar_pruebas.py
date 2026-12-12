@@ -41,7 +41,7 @@ DIR_SCRIPT = os.path.dirname(os.path.abspath(__file__))
 DIR_EXPERIMENTOS = os.path.normpath(os.path.join(DIR_SCRIPT, "..", "..", "telemetria", "experimentos"))
 
 # Firmware v9 (plantController.cpp): torque a 100 % PWM
-TORQUE_SAT = 0.004789 * (5.3 - 0.7107)
+TORQUE_SAT = 0.003663 * (5.3 - 0.4562)
 
 warnings.filterwarnings("ignore", message="Mean of empty slice")       # metricas sin escalones validos: NaN
 warnings.filterwarnings("ignore", message="All-NaN slice encountered")

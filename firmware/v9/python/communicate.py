@@ -1,5 +1,5 @@
 """
-Captura de telemetria + consola de comandos del aeropendulo (firmware v6).
+Captura de telemetria + consola de comandos del aeropendulo (firmware v9).
 
 Uso:
     python communicate.py            -> detecta los puertos y deja elegir
@@ -11,6 +11,11 @@ Guarda:
     telemetria/experimentos/<tipo>_<nn>_<fecha>.csv     (uno por rampa / secuencia F)
 
 Comandos locales (empiezan por '!', los resuelve el PC):
+    !PRUEBAS [a1,..,an,t_ms] -> bateria de pruebas de controladores: eliges el controlador, calibras
+                            el cero (Z) y corre la secuencia F (por defecto 50,30,70,40,80,120,90,50
+                            con 10 s cada una). Al terminar cada prueba su CSV queda cerrado en
+                            telemetria/experimentos/pruebas_<fecha>/ y pregunta por el siguiente.
+                            Despues:  python analisis/analizar_pruebas.py
     !T2V [paso,t_s,max]  -> ensayo de la curva Torque2Voltage: rampa de escalones de PWM (por
                             defecto 5 % cada 15 s hasta 55 %, = R5,15000,55). Se guarda como
                             torque2voltage_<nn>_<fecha>.csv; despues:
@@ -22,6 +27,7 @@ import argparse
 import csv
 import math
 import os
+import queue
 import re
 import struct
 import sys
@@ -55,15 +61,21 @@ DIR_EXPERIMENTOS = os.path.join(DIR_TELEMETRIA, "experimentos")
 # ---------------------------------------------------------------------------
 HEADER = b"\xAA\xBB"
 FOOTER = 0xCC
-FORMATO_PAQUETE = "<I11fBB"                      # timestamp, 11 floats, estado, footer
-TAM_CUERPO = struct.calcsize(FORMATO_PAQUETE)    # 50 bytes (sin el header) -> paquete de 52
+FORMATO_PAQUETE = "<I15fBBB"                     # timestamp, 15 floats, estado, controlador, footer
+TAM_CUERPO = struct.calcsize(FORMATO_PAQUETE)    # 67 bytes (sin el header) -> paquete de 69
+
+# Firmware v5..v8 y v9 sin parametros del MRAC: paquete de 52 bytes (las columnas MRAC y
+# Controlador quedan vacias).
+FORMATO_V5 = "<I11fBB"
+TAM_CUERPO_V5 = struct.calcsize(FORMATO_V5)      # 50 bytes -> paquete de 52
 
 # Firmware anterior (sin Tau_cmd / Tau_aplicado): paquete de 44 bytes. Se sigue aceptando y las
 # columnas de torque quedan en NaN.
 FORMATO_ANTIGUO = "<I9fBB"
 TAM_CUERPO_ANTIGUO = struct.calcsize(FORMATO_ANTIGUO)   # 42 bytes -> paquete de 44
 FORMATOS = (  # (nombre, formato, tamano del cuerpo)
-    ("v5 (52 bytes)", FORMATO_PAQUETE, TAM_CUERPO),
+    ("v9 (69 bytes, con parametros MRAC)", FORMATO_PAQUETE, TAM_CUERPO),
+    ("v5 (52 bytes)", FORMATO_V5, TAM_CUERPO_V5),
     ("antiguo (44 bytes)", FORMATO_ANTIGUO, TAM_CUERPO_ANTIGUO),
 )
 TAM_CUERPO_MAX = max(f[2] for f in FORMATOS)
@@ -71,11 +83,27 @@ TAM_CUERPO_MAX = max(f[2] for f in FORMATOS)
 CABECERAS_CSV = [
     "Timestamp_us", "PWM_Porcentaje", "Angulo_Grados",
     "Acc_X", "Acc_Y", "Acc_Z",
-    "Gyr_X", "Gyr_Y", "Gyr_Z", "Referencia", "Tau_cmd", "Tau_aplicado", "Estado",
+    "Gyr_X", "Gyr_Y", "Gyr_Z", "Referencia", "Tau_cmd", "Tau_aplicado",
+    "MRAC_kx1", "MRAC_kx2", "MRAC_kr", "MRAC_mgl", "Controlador", "Estado",
 ]
 CABECERAS_EXP = ["Tiempo_s"] + CABECERAS_CSV[:-1]
 NOMBRES_ESTADO = {1: "escalon", 2: "rampa", 3: "rampa_desc", 4: "rampa_ascdesc", 5: "secuencia"}
 ESTADO_RAMPA = 2
+ESTADO_SECUENCIA = 5
+
+# Bateria de pruebas (!PRUEBAS). Numeracion de C<n> del firmware v9 (plantController.h)
+CONTROLADORES = {
+    0: ("PID", "pid"),
+    1: ("H-inf skst", "hinf_skst"),
+    2: ("H-inf dido", "hinf_dido"),
+    3: ("H-inf retardo", "hinf_retardo"),
+    4: ("H-inf rapido", "hinf_rapido"),
+    5: ("LQR", "lqr"),
+    6: ("MRAC", "mrac"),
+    7: ("MRAC sigma", "mrac_sigma"),
+}
+PRUEBA_PERFIL = [50, 30, 70, 40, 80, 120, 90, 50]   # grados (el perfil de las simulaciones)
+PRUEBA_T_MS = 10000                                 # ms por referencia
 
 # Ensayo Torque2Voltage (comando local !T2V): rampa ascendente de escalones de PWM
 ETIQUETA_T2V = "torque2voltage"
@@ -88,9 +116,10 @@ MENU = """
       MENU DE CONTROL (firmware v9)
 ================================================
  P xx[,yy]      -> Control: ir a xx grados (-55 a 180) con yy% PWM max (Ej: P90,50)
- C[n]           -> Controlador: C lista, C0 PID, C1 H-inf 'skst', C2 H-inf 'dido', C3 H-inf 'retardo', C4 H-inf 'rapido', C5 LQR, C6 MRAC
+ C[n]           -> Controlador: C lista, C0 PID, C1 H-inf 'skst', C2 H-inf 'dido', C3 H-inf 'retardo', C4 H-inf 'rapido', C5 LQR, C6 MRAC, C7 MRAC sigma
  M<wm>,<zm>     -> MRAC: modelo de referencia (Ej: M2.5,0.9)
  N<gx>,<gr>,<gth> -> MRAC: hiperparametros gamma (Ej: N10,10,50)
+ Y<sigma>       -> MRAC: modificacion sigma de C7 (Ej: Y0.001). C6 <-> C7 conserva lo aprendido
  X              -> MRAC: olvidar lo aprendido (parametros nominales)
  L<k1>,<k2>     -> Ganancias del LQR en N m/rad y N m s/rad (Ej: L0.02865,0.005017)
  K kp,ki,kd     -> Cambiar ganancias PID      (Ej: K60,45,40)
@@ -105,6 +134,9 @@ MENU = """
  S / E          -> Stop suave / Paro de emergencia
  Z              -> Calibrar ceros de sensores
 ------------------------------------------------
+ !PRUEBAS [a1,..,an,t_ms] -> Bateria de pruebas: eliges controlador, calibras el cero y corre
+                   la secuencia (por defecto 50,30,70,40,80,120,90,50 x 10 s). S/E/q aborta la prueba.
+                   Luego: analisis/analizar_pruebas.py
  !T2V [p,t,max] -> Ensayo Torque2Voltage: escalones de p% cada t s hasta max%
                    (por defecto 5,15,55). Luego: analisis/actualizar_torque2voltage.py
 ================================================
@@ -210,8 +242,179 @@ def comando_t2v(argumentos):
     return f"R{paso:g},{round(t_s * 1000)},{maximo:g}", n, n * t_s
 
 
-def comando_local(comando, exp):
+_LOCK_ENVIO = threading.Lock()
+
+
+def enviar(esp32, comando, eco=True):
+    """Manda un comando al ESP32 (los dos hilos que escriben comparten el lock)."""
+    with _LOCK_ENVIO:
+        esp32.write((comando + "\n").encode("ascii"))
+    if eco:
+        sys.stdout.write(f"\n> {comando}\n")
+        sys.stdout.flush()
+
+
+def perfil_pruebas(argumentos):
+    """'!PRUEBAS[a1,..,an,t_ms]' -> (angulos, t_ms) o None si son invalidos."""
+    texto = argumentos.replace(" ", "")
+    if not texto:
+        return list(PRUEBA_PERFIL), PRUEBA_T_MS
+    try:
+        partes = [float(x) for x in texto.split(",")]
+    except ValueError:
+        return None
+    angulos, t_ms = partes[:-1], int(partes[-1])
+    if not (1 <= len(angulos) <= 20 and t_ms > 0 and all(-55 <= a <= 180 for a in angulos)):
+        return None
+    return angulos, t_ms
+
+
+class SesionPruebas(threading.Thread):
+    """Bateria de pruebas de controladores (!PRUEBAS). Corre en su propio hilo; el hilo de teclado le
+    pasa las respuestas mientras pregunta, y S / E / q abortan la prueba en curso.
+
+    Por cada prueba:  elegir controlador -> S -> calibrar el cero (Z, con el pendulo colgando quieto)
+    -> C<n> -> secuencia F. El firmware pone estado = 5 durante la secuencia y vuelve a 0 al terminar,
+    asi que GrabadorExperimentos cierra el CSV solo; luego se manda S (el controlador seguia
+    sosteniendo el ultimo angulo) y se pregunta por el siguiente controlador."""
+
+    def __init__(self, esp32, exp, angulos, t_ms):
+        super().__init__(daemon=True)
+        self.esp32, self.exp = esp32, exp
+        self.angulos, self.t_ms = angulos, t_ms
+        self.duracion = len(angulos) * t_ms / 1000.0
+        self.respuestas = queue.Queue()
+        self.esperando = False
+        self.abortada = False
+        fecha = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        self.directorio = os.path.join(DIR_EXPERIMENTOS, f"pruebas_{fecha}")
+        self.hechas = []
+
+    # -- comunicacion con el usuario --
+    def decir(self, texto):
+        sys.stdout.write(f"\n[PRUEBAS] {texto}\n")
+        sys.stdout.flush()
+
+    def preguntar(self, texto):
+        sys.stdout.write(f"\n[PRUEBAS] {texto}")
+        sys.stdout.flush()
+        self.esperando = True
+        r = self.respuestas.get()
+        self.esperando = False
+        return r.strip()
+
+    def abortar(self):
+        self.abortada = True
+
+    # -- flujo --
+    def elegir(self, sugerido):
+        lista = ", ".join(f"{n}={nombre}" for n, (nombre, _) in CONTROLADORES.items())
+        while True:
+            r = self.preguntar(f"Controlador [{lista}]\n          Enter = C{sugerido}, q = terminar: ")
+            if r.lower() in ("q", "fin", "salir"):
+                return None
+            if r == "":
+                return sugerido
+            r = r.upper().lstrip("C")
+            if r.isdigit() and int(r) in CONTROLADORES:
+                return int(r)
+            self.decir(f"'{r}' no es un controlador valido.")
+
+    def calibrar(self):
+        r = self.preguntar("Calibrar el cero: deja el pendulo COLGANDO QUIETO y presiona Enter "
+                           "(s = saltar, q = terminar): ")
+        if r.lower() == "q":
+            return False
+        if r.lower() == "s":
+            self.decir("Sin calibrar (se usa el cero anterior).")
+        else:
+            enviar(self.esp32, "Z")
+            time.sleep(0.5)
+            self.decir("Cero calibrado.")
+        return True
+
+    def correr(self, n):
+        nombre, etiqueta = CONTROLADORES[n]
+        enviar(self.esp32, f"C{n}")
+        time.sleep(0.3)
+        self.exp.preparar(f"prueba_C{n}_{etiqueta}", ESTADO_SECUENCIA, self.directorio)
+        self.exp.fin.clear()
+        self.abortada = False
+        anterior = self.exp.ultimo[0]
+        seq = ",".join(f"{a:g}" for a in self.angulos)
+        enviar(self.esp32, f"F{seq},{self.t_ms}")
+        self.decir(f"Corriendo C{n} ({nombre}): {self.duracion:.0f} s. S, E o q la abortan.")
+
+        t0 = time.time()
+        while not self.exp.fin.wait(0.5):
+            if self.abortada:
+                break
+            if time.time() - t0 > 5 and self.exp.archivo is None:
+                self.decir("La secuencia no arranco (¿el ESP32 rechazo C/F?). Se salta esta prueba.")
+                self.exp.preparar(None, None, None)
+                return
+            if time.time() - t0 > self.duracion + 30:
+                self.decir("La secuencia no termino a tiempo; se detiene.")
+                break
+        enviar(self.esp32, "S")
+        self.exp.fin.wait(2.0)                     # con S el estado vuelve a 0 y el CSV se cierra
+        ruta, muestras = self.exp.ultimo
+        if not ruta or ruta == anterior or not os.path.exists(ruta):
+            self.decir("No se encontro el CSV de esta prueba.")
+            return
+        if self.abortada:
+            nueva = ruta.replace(".csv", "_abortada.csv")
+            os.replace(ruta, nueva)
+            self.decir(f"Prueba C{n} abortada: {os.path.basename(nueva)} (el analisis la ignora)")
+        else:
+            self.hechas.append((n, ruta, muestras))
+            self.decir(f"Prueba C{n} ({nombre}) lista: {os.path.basename(ruta)}, {muestras} muestras")
+
+    def run(self):
+        os.makedirs(self.directorio, exist_ok=True)
+        seq = ",".join(f"{a:g}" for a in self.angulos)
+        self.decir(f"Bateria de pruebas: referencias {seq} grados, {self.t_ms / 1000:g} s cada una "
+                   f"({self.duracion:.0f} s por prueba).\n          CSV en {self.directorio}")
+        sugerido = 0
+        try:
+            while True:
+                n = self.elegir(sugerido)
+                if n is None:
+                    break
+                enviar(self.esp32, "S")
+                if not self.calibrar():
+                    break
+                self.correr(n)
+                sugerido = (n + 1) % len(CONTROLADORES)
+        except serial.SerialException as e:
+            self.decir(f"Error de puerto: {e}")
+        try:
+            enviar(self.esp32, "S", eco=False)
+        except serial.SerialException:
+            pass
+        self.decir("Fin de la bateria. Pruebas guardadas:")
+        for n, ruta, muestras in self.hechas:
+            sys.stdout.write(f"    C{n} {CONTROLADORES[n][0]:<14} {os.path.basename(ruta)} ({muestras} muestras)\n")
+        if self.hechas:
+            sys.stdout.write(f"  Analisis:  python analisis/analizar_pruebas.py \"{self.directorio}\"\n")
+        elif not os.listdir(self.directorio):
+            os.rmdir(self.directorio)
+        sys.stdout.flush()
+
+
+def comando_local(comando, exp, esp32):
     """Comandos que empiezan por '!': los resuelve el PC. Devuelve lo que hay que mandar al ESP32 o None."""
+    if comando[1:8].upper() == "PRUEBAS":
+        if exp.sesion is not None and exp.sesion.is_alive():
+            sys.stdout.write("\n[!] Ya hay una bateria de pruebas en curso.\n")
+            return None
+        r = perfil_pruebas(comando[8:])
+        if r is None:
+            sys.stdout.write("\n[!] Uso: !PRUEBAS [a1,..,an,t_ms]   (Ej: !PRUEBAS  o  !PRUEBAS50,30,70,8000)\n")
+            return None
+        exp.sesion = SesionPruebas(esp32, exp, *r)
+        exp.sesion.start()
+        return None
     if comando[1:4].upper() == "T2V":
         r = comando_t2v(comando[4:])
         if r is None:
@@ -223,7 +426,7 @@ def comando_local(comando, exp):
             f"\n[T2V] Ensayo Torque2Voltage: {n} escalones, {dur:.0f} s ({dur / 60:.1f} min) -> {cmd}\n"
             "      Deja el pendulo quieto y sin tocar hasta que termine.\n")
         return cmd
-    sys.stdout.write(f"\n[!] Comando local desconocido: {comando}   (disponibles: !T2V)\n")
+    sys.stdout.write(f"\n[!] Comando local desconocido: {comando}   (disponibles: !PRUEBAS, !T2V)\n")
     return None
 
 
@@ -233,14 +436,24 @@ def enviar_comandos(esp32, exp):
             comando = input().strip()
         except (EOFError, KeyboardInterrupt):
             break
+        sesion = exp.sesion
+        if sesion is not None and sesion.is_alive():
+            if sesion.esperando:                  # la bateria de pruebas esta preguntando algo
+                sesion.respuestas.put(comando)
+                continue
+            if comando.upper() in ("S", "E", "Q"):
+                sesion.abortar()                  # aborta la prueba en curso (y frena el motor)
+                if comando.upper() == "Q":
+                    comando = "S"
         if not comando:
             continue
         if comando.startswith("!"):
-            comando = comando_local(comando, exp)
+            comando = comando_local(comando, exp, esp32)
             if comando is None:
                 continue
         try:
-            esp32.write((comando + "\n").encode("ascii"))
+            with _LOCK_ENVIO:
+                esp32.write((comando + "\n").encode("ascii"))
         except (serial.SerialException, UnicodeEncodeError) as e:
             sys.stdout.write(f"\n[!] No se pudo enviar '{comando}': {e}\n")
             continue
@@ -263,6 +476,14 @@ class GrabadorExperimentos:
         self.muestras = 0
         self.contador = 0
         self.etiqueta_siguiente = None   # la pone un comando local (!T2V) para nombrar la proxima rampa
+        self.siguiente = None            # (etiqueta, estado, directorio) del proximo CSV (!PRUEBAS)
+        self.fin = threading.Event()     # se activa cada vez que se cierra un CSV
+        self.ultimo = (None, 0)          # (ruta, muestras) del ultimo CSV cerrado
+        self.sesion = None               # SesionPruebas en curso (!PRUEBAS)
+
+    def preparar(self, etiqueta, estado, directorio):
+        """El proximo CSV con este estado se llama <etiqueta>_<nn>_<fecha>.csv y va en directorio."""
+        self.siguiente = (etiqueta, estado, directorio) if etiqueta else None
 
     def procesar(self, estado, timestamp, fila):
         # Cambio de tipo de perfil (p. ej. rampa -> secuencia sin pasar por 0): nuevo archivo
@@ -279,11 +500,16 @@ class GrabadorExperimentos:
         self.contador += 1
         fecha = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         etiqueta = NOMBRES_ESTADO.get(estado, f"perfil{estado}")
+        directorio = self.directorio
         if self.etiqueta_siguiente and estado == ESTADO_RAMPA:
             etiqueta = self.etiqueta_siguiente
         self.etiqueta_siguiente = None
+        if self.siguiente is not None and self.siguiente[1] == estado:
+            etiqueta, _, directorio = self.siguiente
+            directorio = directorio or self.directorio
+        self.siguiente = None
         self.etiqueta = etiqueta
-        self.nombre = os.path.join(self.directorio, f"{etiqueta}_{self.contador:02d}_{fecha}.csv")
+        self.nombre = os.path.join(directorio, f"{etiqueta}_{self.contador:02d}_{fecha}.csv")
         self.archivo = open(self.nombre, mode="w", newline="")
         self.escritor = csv.writer(self.archivo)
         self.escritor.writerow(CABECERAS_EXP)
@@ -299,6 +525,8 @@ class GrabadorExperimentos:
             if self.etiqueta == ETIQUETA_T2V:
                 sys.stdout.write("[T2V] Ahora:  python analisis/actualizar_torque2voltage.py"
                                  "   (--dry-run para ver el ajuste sin tocar el firmware)\n")
+            self.ultimo = (self.nombre, self.muestras)
+            self.fin.set()
         self.archivo = None
         self.escritor = None
         self.estado = 0
@@ -361,14 +589,17 @@ class LectorTramas:
         return None
 
     def _normalizar(self, fmt, datos):
-        """Tupla comun: (ts, pwm, ang, ax, ay, az, gx, gy, gz, ref, tau_cmd, tau_ap, estado, footer)."""
+        """Tupla comun: (ts, pwm, ang, ax, ay, az, gx, gy, gz, ref, tau_cmd, tau_ap,
+        kx1, kx2, kr, mgl_est, estado, controlador, footer). Lo que el formato no trae va en NaN."""
+        nan = float("nan")
         if fmt[1] == FORMATO_ANTIGUO:
-            nan = float("nan")
-            return datos[:10] + (nan, nan) + datos[10:]
+            return datos[:10] + (nan, nan) + (nan,) * 4 + (datos[10], nan, datos[11])
+        if fmt[1] == FORMATO_V5:
+            return datos[:12] + (nan,) * 4 + (datos[12], nan, datos[13])
         return datos
 
     def paquetes(self):
-        """Generador de tuplas desempaquetadas (formato v5 o antiguo, detectado solo)."""
+        """Generador de tuplas desempaquetadas (formato v9, v5 o antiguo, detectado solo)."""
         while True:
             n = self.ser.in_waiting
             self.buf += self.ser.read(n if n else 1)
@@ -465,8 +696,10 @@ def main():
             tiempo_inicio = time.time()
 
             for datos in lector.paquetes():
-                timestamp, pwm, angulo, ax, ay, az, gx, gy, gz, ref, tau_cmd, tau_ap, estado, _ = datos
-                fila = [timestamp, pwm, angulo, ax, ay, az, gx, gy, gz, ref, tau_cmd, tau_ap]
+                (timestamp, pwm, angulo, ax, ay, az, gx, gy, gz, ref, tau_cmd, tau_ap,
+                 kx1, kx2, kr, mgl_est, estado, ctrl, _) = datos
+                fila = [timestamp, pwm, angulo, ax, ay, az, gx, gy, gz, ref, tau_cmd, tau_ap,
+                        kx1, kx2, kr, mgl_est, ctrl]
                 escritor.writerow(fila + [estado])
                 paquetes_recibidos += 1
                 if paquetes_recibidos % 50 == 0:
@@ -474,10 +707,12 @@ def main():
 
                 exp.procesar(estado, timestamp, fila)
 
-                if paquetes_recibidos % 200 == 0:
+                if paquetes_recibidos % 200 == 0 and not (exp.sesion and exp.sesion.esperando):
                     sys.stdout.write(
                         f"\r [Grabando...] Ang: {angulo:6.2f}° | GyroZ: {gz:6.2f} rad/s | "
-                        f"PWM: {pwm:5.1f}% | Muestras: {paquetes_recibidos} | Rotas: {lector.basura}   ")
+                        f"PWM: {pwm:5.1f}% | "
+                        + ("" if math.isnan(kx2) else f"kx2: {kx2:6.2f} | ")
+                        + f"Muestras: {paquetes_recibidos} | Rotas: {lector.basura}   ")
                     sys.stdout.flush()
 
     except KeyboardInterrupt:

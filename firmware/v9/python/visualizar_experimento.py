@@ -35,8 +35,8 @@ DIR_GRAFICAS = os.path.join(DIR_TELEMETRIA, "graficas")
 # ---------------------------------------------------------------------------
 MGL = 0.0107                    # N m
 V_ALIM = 5.3                    # V a 100 % PWM
-K_TORQUE = 0.004789             # N m / V
-V_DZ = 0.7107                   # V
+K_TORQUE = 0.003663             # N m / V
+V_DZ = 0.4562                   # V
 TAU_TRANSICION_DZ = 0.0002      # N m
 TORQUE_SAT = K_TORQUE * (V_ALIM - V_DZ)
 
