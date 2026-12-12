@@ -20,6 +20,7 @@ v8/
 │   ├── visualizador.py      Tiempo real: ángulo, torque (comandado/aplicado/gravedad), PWM, gyro
 │   ├── visualizar_experimento.py   Gráfica de un CSV de experimento (rampa, secuencia)
 │   └── analisis/
+│       ├── actualizar_torque2voltage.py   Ajusta K_TORQUE/V_DZ del último ensayo !T2V y los escribe en el firmware
 │       ├── curva_torque_rampa.py   Curva V→τ del motor desde una rampa R (+ TORQUE_SAT)
 │       ├── simular_pid.py          Simulador del lazo con PID (probar ganancias antes de flashear)
 │       ├── simular_hinf.py         Simulador del lazo con H∞ (lee hinfCoeffs.h) vs PID
@@ -383,6 +384,18 @@ equilibrio estático de cada escalón, τ = mgl·sin(θ_ss), con `python/analisi
 | potencia a·(V−V0)^n | 0.17 | 18.1 | n = 1.10, prácticamente lineal |
 | poly2 b·(V−V0)+c·(V−V0)² | 0.16 | 18.9 | c casi nulo |
 | cuadrático a·(V−V0)² | 0.41 | 23.9 | descartado (V0 < 0) |
+
+### Re-identificar el modelo (automático)
+
+1. `python communicate.py` → comando local `!T2V` (manda `R5,15000,65`: escalones de 5 % PWM cada 15 s
+   hasta 65 %, ~3.3 min). Se guarda como `telemetria/experimentos/torque2voltage_<nn>_<fecha>.csv`.
+   Con argumentos: `!T2V paso,t_s,max` (p. ej. `!T2V2.5,15,65`).
+2. `python analisis/actualizar_torque2voltage.py` → toma el `torque2voltage_*.csv` más reciente, ajusta
+   τ = K·(V−V_DZ), compara con el firmware actual y reescribe `_kTorque`, `_vDeadZone` (y comentarios) en
+   `plantController.cpp`, más las copias en `visualizador.py`, `visualizar_experimento.py` y `simular_pid.py`.
+   `--dry-run` solo muestra; `--grafica` dibuja el ajuste. Aborta sin tocar nada si hay menos de 4 escalones
+   útiles o RMSE > 0.6 mN·m (`--forzar` para saltarlo). Descarta escalones con θ > 85° o que oscilan.
+3. Recompilar y flashear. La tabla de abajo es del ensayo de v5 y no se regenera.
 
 Firmware (`plantController.cpp`):
 
