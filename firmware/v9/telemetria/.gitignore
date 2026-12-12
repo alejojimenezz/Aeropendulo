@@ -4,3 +4,5 @@
 registros/*.csv
 experimentos/*.csv
 experimentos/**/*.csv
+# Ensayo T5,10000,60 (escalones que suben y bajan) usado en contrastar_modelo_rampa.py
+!experimentos/rampa_ascdesc_01_2026-12-12_17-33-44.csv
