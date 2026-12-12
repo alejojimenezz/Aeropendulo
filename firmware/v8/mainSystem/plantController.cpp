@@ -5,9 +5,8 @@
 // 180° (pendulo invertido) queda en el interior del rango y no en el salto de -180/+180.
 const float ANGULO_CONTINUO_MIN = -90.0f;   // rango continuo: -90° .. 270°
 
-// Zona de seguridad (en el rango continuo): fuera de [CORTE_NEG, CORTE_POS] el PID apaga el
-// motor y se DETIENE (hay que mandar otro P/F). En v4 se reanudaba solo al salir de la zona,
-// lo que producia un ciclo limite al pedir referencias cerca del corte.
+// Zona de seguridad (en el rango continuo): fuera de [CORTE_NEG, CORTE_POS] el control apaga el
+// motor y se DETIENE (hay que mandar otro P/F).
 const float ANGULO_CORTE_POS = 195.0f;      // 15° de margen sobre REF_MAX
 const float ANGULO_CORTE_NEG = -60.0f;
 
@@ -26,6 +25,16 @@ const float TAU_GYRO_S = 1.35e-3f;
 
 // Prefiltro automatico del LQR [s]: suaviza los escalones grandes para que el error no sature el motor
 const float LQR_TAU_PREFILTRO = 0.5f;
+
+// Relacion nominal b/J de la planta [1/s] (usada para poblar _ssModel)
+const float PLANTA_B_OVER_J = 1.5f;
+
+// Parametros por defecto y cotas de proyeccion del MRAC directo
+const float MRAC_WN_DEFAULT   = 4.0f;      // [rad/s]
+const float MRAC_ZETA_DEFAULT = 1.0f;      // Criticamente amortiguado
+const float MRAC_KX1_MAX      = 0.15f;     // [N m / rad]
+const float MRAC_KX2_MAX      = 0.03f;     // [N m s / rad]
+const float MRAC_KR_MAX       = 0.15f;     // [N m / rad]
 
 static float clampf(float x, float lo, float hi) {
     return (x < lo) ? lo : (x > hi) ? hi : x;
@@ -55,8 +64,8 @@ plantController::plantController(plantStatus* plantaPtr) {
     _tipoControl = CTRL_TIPO_PID;
     _hinf = nullptr;
     _tauLin = 0.0f;
-    _lastErrorRad = 0.0f;
     _lqrK1 = 0.0f; _lqrK2 = 0.0f;         // Se sobrescriben en setup() con setLQR()
+    _state = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     resetHinfState();
     setSamplingTime(0.004f);              // Se sobrescribe en setup() con el Ts del LoopTimer
     _seqCount = 0; _seqIndex = 0; _seqTimeMs = 0; _lastSeqTimeMs = 0;
@@ -64,20 +73,42 @@ plantController::plantController(plantStatus* plantaPtr) {
     // Parametros fisicos
     _plantVoltage = 5.3f;
     _J = 4.4823e-04f;
-    // mgl de la compensacion de gravedad, recalibrado UNA vez en lazo cerrado (2026-12-12): con el mapa del
-    // motor del !T2V de las 03:11, en reposo el controlador pedia tau_cmd = 0.93 * 0.0107*sin(theta)
-    // (registro_datos_2026-12-12_03-18-14.csv, zonas 24..130 deg, residuo < 0.25 mN m). El valor geometrico
-    // ((m1 l1 - m2 l2) g) es 0.0107; la diferencia de 7 % viene del mapa del motor, que cambio entre el !T2V y
-    // la prueba (ver README, "Recalibracion de mgl"). actualizar_torque2voltage.py lee este _mgl: un !T2V nuevo
-    // ajusta _kTorque contra 0.0099 y la compensacion (que solo depende de mgl/k) sigue siendo consistente.
+    // mgl de la compensacion de gravedad, recalibrado en lazo cerrado (actualizar_torque2voltage.py lee _mgl)
     _mgl = 0.0099f;
+    initStateSpace(_J, PLANTA_B_OVER_J * _J, _mgl);
 
-    // Modelo del motor (tension -> torque), identificado con la rampa R5,15000,55
-    // (telemetria/experimentos/torque2voltage_01_2026-12-12_03-11-00.csv). RMSE = 0.17 mN m.
-    // Generado por python/analisis/actualizar_torque2voltage.py
+    // Modelo del motor (tension -> torque), generado por python/analisis/actualizar_torque2voltage.py
     _kTorque = 0.004789f;
     _vDeadZone = 0.7107f;                                      // 13.4 % PWM
     _torqueSat = _kTorque * (_plantVoltage - _vDeadZone);      // 0.02198 N m (extrapolado)
+
+    // MRAC directo: se inicializa despues de _ssModel para calcular las ganancias nominales
+    _mracXm = 0.0f;
+    _mracXmDot = 0.0f;
+    _mracGammaX1 = 0.03f;
+    _mracGammaX2 = 0.01f;
+    _mracGammaR  = 0.03f;
+    _mracSigma   = 0.05f;
+    setMRACModel(MRAC_WN_DEFAULT, MRAC_ZETA_DEFAULT);
+}
+
+void plantController::initStateSpace(float J, float b, float mgl) {
+    _ssModel.J = J;
+    _ssModel.b = b;
+    _ssModel.bOverJ = (J > 0.0f) ? (b / J) : 0.0f;
+    _ssModel.mgl = mgl;
+
+    _ssModel.A[0][0] = 0.0f;  _ssModel.A[0][1] = 1.0f;
+    _ssModel.A[1][0] = 0.0f;  _ssModel.A[1][1] = -_ssModel.bOverJ;
+
+    _ssModel.B[0] = 0.0f;
+    _ssModel.B[1] = (J > 0.0f) ? (1.0f / J) : 0.0f;
+
+    _ssModel.C[0][0] = 1.0f;  _ssModel.C[0][1] = 0.0f;
+    _ssModel.C[1][0] = 0.0f;  _ssModel.C[1][1] = 1.0f;
+
+    _ssModel.D[0] = 0.0f;
+    _ssModel.D[1] = 0.0f;
 }
 
 void plantController::setSamplingTime(float Ts_seconds) {
@@ -95,9 +126,43 @@ void plantController::setLQR(float K1, float K2) {
     _lqrK1 = K1; _lqrK2 = K2;
 }
 
-// Prefiltro de referencia de 1er orden. Con derivada sobre la medida, el lazo cerrado tiene
-// el cero del PI en s = -Ki/Kp, que es lo que produce el sobrepico. Un prefiltro con
-// tau = Kp/Ki lo cancela exactamente (equivale a ponderar el setpoint del termino P con b = 0).
+void plantController::setMRACModel(float wn, float zeta) {
+    if (wn <= 0.0f || zeta <= 0.0f) return;
+    _mracWn = wn;
+    _mracZeta = zeta;
+    _mracWn2 = _mracWn * _mracWn;
+    _mracTwoZetaWn = 2.0f * _mracZeta * _mracWn;
+
+    // Solucion analitica cerrada de A_m^T P + P A_m = -diag(wn^2, 1)
+    _mracP12 = 0.5f;
+    _mracP22 = 1.0f / _mracTwoZetaWn;
+
+    // Ganancias nominales a partir del modelo en espacio de estados (_ssModel)
+    const float kPos = _ssModel.J * _mracWn2;
+    const float kVel = fmaxf(0.0f, _ssModel.J * (_mracTwoZetaWn - _ssModel.bOverJ));
+    setMRACNominal(kPos, kVel, kPos);
+}
+
+void plantController::setMRACGains(float gammaX1, float gammaX2, float gammaR, float sigma) {
+    _mracGammaX1 = fmaxf(0.0f, gammaX1);
+    _mracGammaX2 = fmaxf(0.0f, gammaX2);
+    _mracGammaR  = fmaxf(0.0f, gammaR);
+    _mracSigma   = fmaxf(0.0f, sigma);
+}
+
+void plantController::setMRACNominal(float kx1_0, float kx2_0, float kr_0) {
+    _mracKx10 = clampf(kx1_0, 0.0f, MRAC_KX1_MAX);
+    _mracKx20 = clampf(kx2_0, 0.0f, MRAC_KX2_MAX);
+    _mracKr0  = clampf(kr_0,  0.0f, MRAC_KR_MAX);
+    resetMRACGains();
+}
+
+void plantController::resetMRACGains() {
+    _mracKx1 = _mracKx10;
+    _mracKx2 = _mracKx20;
+    _mracKr  = _mracKr0;
+}
+
 void plantController::setPrefilter(float tau) {
     if (tau < 0.0f) {
         _prefilterAuto = true;
@@ -110,7 +175,10 @@ void plantController::setPrefilter(float tau) {
 
 void plantController::updatePrefilterAuto() {
     if (!_prefilterAuto) return;
-    if (_tipoControl == CTRL_TIPO_LQR) {
+    if (_tipoControl == CTRL_TIPO_MRAC) {
+        // El modelo de referencia de 2o orden ya suaviza los escalones de referencia
+        _tauPrefilter = 0.0f;
+    } else if (_tipoControl == CTRL_TIPO_LQR) {
         _tauPrefilter = LQR_TAU_PREFILTRO;
     } else if (_hinf != nullptr) {
         // H-inf de 1 grado de libertad: el prefiltro quita el sobrepico que da el pico de T
@@ -129,25 +197,41 @@ void plantController::resetHinfState() {
     for (int i = 0; i < HINF_MAX_FAST; i++) _hinfXf[i] = 0.0f;
 }
 
-void plantController::resetPIDState() {
+void plantController::resetMRACState() {
+    _mracXm    = _state.theta;
+    _mracXmDot = _state.thetaDot;
+    resetMRACGains();
+}
+
+void plantController::resetState() {
     _integral = 0.0f;
     resetHinfState();
     _tauLin = 0.0f;
-    _lastErrorRad = 0.0f;
     _signoSaturacion = 0;
     _tauCmd = NAN;
+
     _filteredGz = -_planta->gz;   // Arranca el filtro en la medida actual (sin transitorio)
     _gzHist[0] = _gzHist[1] = _filteredGz;
-    _refFiltered = anguloContinuo(_planta->angulo_as5600);   // El prefiltro parte del angulo actual
+
+    const float angulo = anguloContinuo(_planta->angulo_as5600);
+    _refFiltered = angulo;        // El prefiltro parte del angulo actual
     _refFiltered1 = _refFiltered;
+
+    _state.thetaDeg = angulo;
+    _state.theta    = angulo * (PI / 180.0f);
+    _state.thetaDot = _filteredGz;
+    _state.ref      = _refFiltered * (PI / 180.0f);
+    _state.error    = 0.0f;
+
+    resetMRACState();
 }
 
 void plantController::setTarget(float targetAngle, float maxSpeedPWM, ControlMode mode) {
     _setpointAngle = clampf(targetAngle, REF_MIN, REF_MAX);
     _maxSpeedPWM = clampf(maxSpeedPWM, 0.0f, 100.0f);
     // Solo se reinicia el estado al arrancar desde reposo. Si ya estaba controlando, el
-    // prefiltro y la integral continuan: cambio de referencia sin saltos.
-    if (_currentMode == CTRL_NONE) resetPIDState();
+    // prefiltro y los estados internos continuan: cambio de referencia sin saltos.
+    if (_currentMode == CTRL_NONE) resetState();
     _currentMode = mode;
 }
 
@@ -173,31 +257,34 @@ float plantController::maxTorque() {
 }
 
 bool plantController::setControllerType(int tipo) {
-    if (tipo < CTRL_TIPO_PID || tipo > CTRL_TIPO_LQR) return false;
+    if (tipo < CTRL_TIPO_PID || tipo > CTRL_TIPO_MRAC) return false;
 
-    const bool esLQR = (tipo == CTRL_TIPO_LQR);
-    const HinfCoeffs* h = (tipo == CTRL_TIPO_PID || esLQR) ? nullptr : &HINF_JUEGOS[tipo - 1];
+    const bool esLQR  = (tipo == CTRL_TIPO_LQR);
+    const bool esMRAC = (tipo == CTRL_TIPO_MRAC);
+    const HinfCoeffs* h = (tipo == CTRL_TIPO_PID || esLQR || esMRAC) ? nullptr : &HINF_JUEGOS[tipo - 1];
     if (h != nullptr) {
         // Los coeficientes estan discretizados para un Ts concreto
         if (fabsf(h->tsDiseno - _Ts) > 1e-6f || h->nF < 0 || h->nF > HINF_MAX_FAST) {
             Serial.printf("H-inf '%s' discretizado con Ts=%.4f s, el lazo usa Ts=%.4f s. "
-                          "Regenera hinfCoeffs.h (python/analisis/hinf_coeficientes.py).\n",
+                          "Regenera los coeficientes (python/analisis/hinf_coeficientes.py).\n",
                           h->nombre, h->tsDiseno, _Ts);
             return false;
         }
     }
 
     if (_currentMode != CTRL_NONE) {
-        // Cambio sin salto: el nuevo controlador arranca dando el mismo torque (sin gravedad)
-        // que el anterior en el ultimo ciclo. Todo se carga en su estado lento/integral.
-        const float e = _lastErrorRad;
+        // Cambio sin salto apoyado en el vector de estado compartido (_state)
+        const float e = _state.error;
         const float limTorque = 2.5f * maxTorque();
-        if (esLQR) {
+        if (esMRAC) {
+            // El modelo de referencia parte de (_state.theta, _state.thetaDot) y ganancias nominales
+            resetMRACState();
+        } else if (esLQR) {
             // El LQR no tiene estado: el torque salta a K1*e - K2*theta_dot
         } else if (h == nullptr) {
             if (_Ki > 0.0001f) {
-                float max_integral = limTorque / (_J * _Ki);
-                _integral = clampf((_tauLin / _J - _Kp * e + _Kd * _filteredGz) / _Ki,
+                float max_integral = limTorque / (_ssModel.J * _Ki);
+                _integral = clampf((_tauLin / _ssModel.J - _Kp * e + _Kd * _state.thetaDot) / _Ki,
                                    -max_integral, max_integral);
             } else {
                 _integral = 0.0f;
@@ -208,7 +295,7 @@ bool plantController::setControllerType(int tipo) {
             _hinfXs = clampf((_tauLin - (h->k0 + h->D) * e) / h->cS, -lim, lim);
         }
     } else {
-        resetPIDState();
+        resetState();
     }
 
     _tipoControl = tipo;
@@ -233,7 +320,7 @@ void plantController::update() {
                 _seqIndex++;
                 _setpointAngle = clampf(_seqAngles[_seqIndex], REF_MIN, REF_MAX);
             } else {
-                // Fin de la secuencia (telemetria vuelve a estado 0). El PID sigue
+                // Fin de la secuencia (telemetria vuelve a estado 0). El controlador sigue
                 // sosteniendo el ultimo angulo; se detiene con S / E.
                 _currentMode = CTRL_PID_POSITION;
             }
@@ -265,23 +352,28 @@ void plantController::update() {
         _refFiltered1 = _setpointAngle;
     }
 
-    // Filtro del gyro: lo usan PID y LQR, corre siempre para que el cambio de controlador sea sin salto.
-    // 1) Mediana de 3: el MPU6050 da lecturas falsas de UNA muestra (p. ej. -4.5 rad/s entre dos de -0.5,
-    //    registro v7 2026-12-02_12-56-45). Con K2 del LQR eso pedia torque negativo -> el motor se invertia
-    //    un tick al 55-70 %. La mediana las elimina con 1 tick de retardo como maximo.
-    // 2) EMA con constante de tiempo TAU_GYRO_S.
+    // Filtro del gyro (mediana de 3 + EMA): corre siempre para que _state.thetaDot este listo
     const float gz = -_planta->gz;
     const float gzMed = mediana3(gz, _gzHist[0], _gzHist[1]);
     _gzHist[1] = _gzHist[0];
     _gzHist[0] = gz;
     _filteredGz = _alphaGyro * gzMed + (1.0f - _alphaGyro) * _filteredGz;
 
-    if (_tipoControl == CTRL_TIPO_LQR) {
-        LQRcontroller(angulo);
+    // Actualizacion unica del vector de estado compartido por todos los controladores
+    _state.thetaDeg = angulo;
+    _state.theta    = angulo * (PI / 180.0f);
+    _state.thetaDot = _filteredGz;
+    _state.ref      = _refFiltered * (PI / 180.0f);
+    _state.error    = _state.ref - _state.theta;
+
+    if (_tipoControl == CTRL_TIPO_MRAC) {
+        MRACController();
+    } else if (_tipoControl == CTRL_TIPO_LQR) {
+        LQRcontroller();
     } else if (_hinf != nullptr) {
-        HinfController(angulo);
+        HinfController();
     } else {
-        PIDcontroller(angulo);
+        PIDcontroller();
     }
 }
 
@@ -313,9 +405,8 @@ float plantController::getTorqueAplicado() {
     return (dir == -1) ? tau : -tau;
 }
 
-// Inversa: V = V_DZ + tau / k  (compensa la zona muerta). Para |tau| < TAU_TRANSICION_DZ la
+// Inversa: V = V_DZ + tau / k (compensa la zona muerta). Para |tau| < TAU_TRANSICION_DZ la
 // tension crece linealmente desde 0 para que no haya un salto de +-V_DZ al cruzar por cero.
-// No satura: el duty se limita despues con _maxSpeedPWM.
 float plantController::Torque2Voltage(float torque) {
     float t_abs = fabs(torque);
     float voltage;
@@ -330,32 +421,21 @@ float plantController::Torque2Voltage(float torque) {
 // =========================================================
 // PID + COMPENSACION DE GRAVEDAD
 // =========================================================
-// Se ejecuta una vez por periodo Ts (LoopTimer), con los sensores recien leidos, despues del
-// corte de seguridad, el prefiltro y el filtro del gyro (update()).
-void plantController::PIDcontroller(float angulo) {
+void plantController::PIDcontroller() {
     const float dt = _Ts;
+    const float e  = _state.error;
 
-    const float error_rad = (_refFiltered - angulo) * (PI / 180.0f);
-    const float theta_rad = angulo * (PI / 180.0f);
-    _lastErrorRad = error_rad;
-
-    // Derivada sobre la medida (gyro filtrado en update()): sin "derivative kick"
-    const float theta_dot = _filteredGz;
-
-    // Integral con anti-windup: no integra si la salida esta saturada y el error empuja hacia
-    // esa misma saturacion (integracion condicional); ademas se limita su valor maximo.
     if (_Ki > 0.0001f) {
-        if (_signoSaturacion * error_rad <= 0.0f) _integral += error_rad * dt;
+        if (_signoSaturacion * e <= 0.0f) _integral += e * dt;
 
-        float max_integral = (maxTorque() * 2.5f) / (_J * _Ki);
+        float max_integral = (maxTorque() * 2.5f) / (_ssModel.J * _Ki);
         _integral = clampf(_integral, -max_integral, max_integral);
     } else {
         _integral = 0.0f;
     }
 
-    // Ley de control en torque
-    float term_PID = _J * ((_Kp * error_rad) + (_Ki * _integral) - (_Kd * theta_dot));
-    float comp_gravedad = _mgl * sinf(theta_rad);
+    float term_PID = _ssModel.J * ((_Kp * e) + (_Ki * _integral) - (_Kd * _state.thetaDot));
+    float comp_gravedad = _ssModel.mgl * sinf(_state.theta);
     _tauLin = term_PID;
     applyTorque(term_PID + comp_gravedad);
 }
@@ -363,30 +443,18 @@ void plantController::PIDcontroller(float angulo) {
 // =========================================================
 // H-INFINITO + COMPENSACION DE GRAVEDAD + RESORTE VIRTUAL
 // =========================================================
-// tau = mgl*sin(theta) + k0*e + K(z)*e
-// Juego 'skst' (C1, Hinf_SKST.m): k0 = 0, K se diseño directamente para 1/(J s^2 + b s), con
-// perturbacion de torque a la entrada (accion integral) y prefiltro 1/(tr s + 1)^2.
-// Juegos 'dido' / 'retardo' (C2 / C3):
-// Con la gravedad compensada la planta es 1/(J s^2 + b s); el resorte virtual k0 = mgl*cos(th0)
-// la convierte en 1/(J s^2 + b s + k0), que es la planta con la que se diseño K (Hinf_dido.m)
-// en th0 = 50°. Asi el lazo lineal es el del diseño en cualquier angulo, no solo en th0.
-// K(z) = D + modo lento (aS, bS, cS) + parte rapida (AF, BF, CF), ver hinfCoeffs.h.
-void plantController::HinfController(float angulo) {
+void plantController::HinfController() {
     const HinfCoeffs& h = *_hinf;
-
-    const float e = (_refFiltered - angulo) * (PI / 180.0f);
-    const float theta_rad = angulo * (PI / 180.0f);
-    _lastErrorRad = e;
+    const float e = _state.error;
 
     // Salida (usa los estados del ciclo anterior: forma ZOH y[k] = C x[k] + D e[k])
     float uK = h.D * e + h.cS * _hinfXs;
     for (int i = 0; i < h.nF; i++) uK += h.CF[i] * _hinfXf[i];
 
     _tauLin = h.k0 * e + uK;
-    applyTorque(_tauLin + _mgl * sinf(theta_rad));   // actualiza _signoSaturacion
+    applyTorque(_tauLin + _ssModel.mgl * sinf(_state.theta));
 
-    // Modo lento con anti-windup: no avanza si la salida satura y el modo empuja hacia esa
-    // misma saturacion (el equivalente a la integracion condicional del PID); ademas se limita.
+    // Modo lento con anti-windup condicional
     const float signoModo = (h.cS >= 0.0f) ? 1.0f : -1.0f;
     if (_signoSaturacion * e * signoModo <= 0.0f) _hinfXs = h.aS * _hinfXs + h.bS * e;
     const float limXs = (maxTorque() * 2.5f) / fabsf(h.cS);
@@ -405,25 +473,49 @@ void plantController::HinfController(float angulo) {
 // =========================================================
 // LQR + COMPENSACION DE GRAVEDAD
 // =========================================================
-// Con la gravedad compensada la planta es J th'' + b th' = v  ->  A = [0 1; 0 -b/J], B = [0; 1/J]
-// (lqr_aero.m). Estado x = [theta - ref; theta_dot], v = -K x:
-//   tau = mgl*sin(theta) + K1*e - K2*theta_dot,   e = ref_filtrada - theta
-// theta_dot es el gyro filtrado (igual que la derivada del PID). Sin integrador: la friccion de
-// Coulomb o un error en mgl dejan un pequeño error en estado estacionario.
-void plantController::LQRcontroller(float angulo) {
-    const float e = (_refFiltered - angulo) * (PI / 180.0f);
-    const float theta_rad = angulo * (PI / 180.0f);
-    _lastErrorRad = e;
-
-    _tauLin = _lqrK1 * e - _lqrK2 * _filteredGz;
-    applyTorque(_tauLin + _mgl * sinf(theta_rad));
+void plantController::LQRcontroller() {
+    _tauLin = _lqrK1 * _state.error - _lqrK2 * _state.thetaDot;
+    applyTorque(_tauLin + _ssModel.mgl * sinf(_state.theta));
 }
 
-// Torque pedido -> PWM (modelo del motor), saturacion y direccion. Comun a PID, H-inf y LQR.
-// Sin reversa (_permitirReversa = false) el torque se limita a >= 0: la helice solo empuja en un
-// sentido (tau_min = 0, como en el modelo de MATLAB). Ese limite cuenta como saturacion inferior
-// (_signoSaturacion = -1) para que el anti-windup del PID y del H-inf no integre hacia abajo
-// mientras el motor esta en 0.
+// =========================================================
+// MRAC DIRECTO + COMPENSACION DE GRAVEDAD
+// =========================================================
+// Modelo de referencia: xm'' + 2*zeta*wn*xm' + wn^2*xm = wn^2*ref
+// Ley de control:       tau = mgl*sin(theta) + kr*ref - kx1*theta - kx2*theta_dot
+// Adaptacion directa (Lyapunov + sigma-modificacion + anti-windup condicional):
+//   s_e  = p12*(theta - xm) + p22*(theta_dot - xm_dot)
+//   kr'  = -gammaR  * s_e * ref       - sigma*(kr  - kr0)
+//   kx1' = +gammaX1 * s_e * theta     - sigma*(kx1 - kx10)
+//   kx2' = +gammaX2 * s_e * theta_dot - sigma*(kx2 - kx20)
+void plantController::MRACController() {
+    const float dt = _Ts;
+
+    // 1. Ley de control con las ganancias actuales y el estado compartido _state
+    _tauLin = _mracKr * _state.ref - _mracKx1 * _state.theta - _mracKx2 * _state.thetaDot;
+    applyTorque(_tauLin + _ssModel.mgl * sinf(_state.theta));   // actualiza _signoSaturacion
+
+    // 2. Error respecto al modelo de referencia y proyeccion s_e = e^T P [0; 1]
+    const float se = _mracP12 * (_state.theta - _mracXm) + _mracP22 * (_state.thetaDot - _mracXmDot);
+
+    // 3. Actualizacion directa de ganancias (anti-windup condicional + proyeccion)
+    if (_signoSaturacion * se >= 0.0f) {
+        const float dKx1 = (_mracGammaX1 * se * _state.theta    - _mracSigma * (_mracKx1 - _mracKx10)) * dt;
+        const float dKx2 = (_mracGammaX2 * se * _state.thetaDot - _mracSigma * (_mracKx2 - _mracKx20)) * dt;
+        const float dKr  = (-_mracGammaR * se * _state.ref      - _mracSigma * (_mracKr  - _mracKr0))  * dt;
+
+        _mracKx1 = clampf(_mracKx1 + dKx1, 0.0f, MRAC_KX1_MAX);
+        _mracKx2 = clampf(_mracKx2 + dKx2, 0.0f, MRAC_KX2_MAX);
+        _mracKr  = clampf(_mracKr  + dKr,  0.0f, MRAC_KR_MAX);
+    }
+
+    // 4. Avance del modelo de referencia (Euler semi-implicito)
+    const float xm_ddot = _mracWn2 * (_state.ref - _mracXm) - _mracTwoZetaWn * _mracXmDot;
+    _mracXmDot += xm_ddot * dt;
+    _mracXm    += _mracXmDot * dt;
+}
+
+// Torque pedido -> PWM (modelo del motor), saturacion y direccion. Comun a todos los controladores.
 void plantController::applyTorque(float tauTotal) {
     _tauCmd = tauTotal;
 

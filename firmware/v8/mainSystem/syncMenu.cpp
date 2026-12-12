@@ -24,10 +24,24 @@ void SyncMenu::processSerialCommands() {
     }
 }
 
+void SyncMenu::printMracParams() {
+    Serial.printf("MRAC (C%d): wn=%.2f zeta=%.2f | k=(%.5f, %.6f, %.5f) | k0=(%.5f, %.6f, %.5f) | "
+                  "g=(%.4f, %.4f, %.4f) sigma=%.3f | prefiltro tau=%.3f s (%s)\n",
+                  CTRL_TIPO_MRAC,
+                  _controlador->getMracWn(), _controlador->getMracZeta(),
+                  _controlador->getMracKx1(), _controlador->getMracKx2(), _controlador->getMracKr(),
+                  _controlador->getMracKx10(), _controlador->getMracKx20(), _controlador->getMracKr0(),
+                  _controlador->getMracGammaX1(), _controlador->getMracGammaX2(),
+                  _controlador->getMracGammaR(), _controlador->getMracSigma(),
+                  _controlador->getPrefilterTau(), _controlador->isPrefilterAuto() ? "auto" : "manual");
+}
+
 void SyncMenu::printGains() {
     // Texto ASCII: communicate.py lo separa de los paquetes binarios y lo muestra como [ESP32]
     const HinfCoeffs* h = _controlador->getHinf();
-    if (_controlador->getControllerType() == CTRL_TIPO_LQR) {
+    if (_controlador->getControllerType() == CTRL_TIPO_MRAC) {
+        printMracParams();
+    } else if (_controlador->getControllerType() == CTRL_TIPO_LQR) {
         Serial.printf("Controlador C%d = LQR: K1=%.5f N m/rad  K2=%.6f N m s/rad | prefiltro tau=%.3f s (%s)\n",
                       CTRL_TIPO_LQR, _controlador->getLqrK1(), _controlador->getLqrK2(),
                       _controlador->getPrefilterTau(), _controlador->isPrefilterAuto() ? "auto" : "manual");
@@ -49,13 +63,11 @@ void SyncMenu::printControllers() {
     Serial.printf("Reversa del motor: %s\n", _controlador->getReversa() ? "permitida" : "NO (torque >= 0)");
     Serial.printf("Controladores: C0 = PID");
     for (int i = 0; i < HINF_NUM_JUEGOS; i++) Serial.printf(" | C%d = H-inf '%s'", i + 1, HINF_JUEGOS[i].nombre);
-    Serial.printf(" | C%d = LQR", CTRL_TIPO_LQR);
+    Serial.printf(" | C%d = LQR | C%d = MRAC", CTRL_TIPO_LQR, CTRL_TIPO_MRAC);
     Serial.printf("  (activo: C%d)\n", _controlador->getControllerType());
 }
 
 void SyncMenu::printLoopInfo() {
-    // Tiempos del lazo de control desde el ultimo I. exec_max debe quedar bien por debajo de Ts.
-    // errores I2C: lecturas fallidas (ruido del motor); en ese tick se usa la medida anterior del sensor.
     Serial.printf("Lazo: Ts=%lu us | exec ultimo=%lu us, max=%lu us | jitter max=%lu us | overruns=%lu | "
                   "errores I2C: AS5600=%lu MPU=%lu | picos gyro descartados=%lu\n",
                   (unsigned long)_lazo->periodUs(), (unsigned long)_lazo->lastExecUs,
@@ -69,7 +81,7 @@ void SyncMenu::printLoopInfo() {
 }
 
 void SyncMenu::stopAll(bool eStop) {
-    _controlador->stop();                 // Detiene el PID o la secuencia activa
+    _controlador->stop();                 // Detiene el controlador o la secuencia activa
     _planta->stopProfile();               // Detiene cualquier rampa en curso
     _planta->applyMotor(0.0, 0, eStop);   // Coast (S) o freno en corto (E)
 }
@@ -105,7 +117,6 @@ void SyncMenu::executeCommand(String input) {
     }
     else if (cmd == 'F') {
         // Formato: F<ang1>,<ang2>,...,<angN>,<t_ms>   (max. MAX_SEQ_REFS referencias)
-        // Ej: F20,30,50,70,10,2000 -> 20°,30°,50°,70°,10° con 2000 ms en cada una
         _planta->stopProfile();
 
         float angles[MAX_SEQ_REFS];
@@ -120,10 +131,9 @@ void SyncMenu::executeCommand(String input) {
             commaIdx = input.indexOf(',', startIdx);
         }
 
-        // El último valor es el tiempo. Si aún quedaban comas hubo demasiadas referencias: se rechaza.
         if (commaIdx == -1 && count > 0 && startIdx < (int)input.length()) {
             uint32_t t_ms = input.substring(startIdx).toInt();
-            _controlador->setSequence(angles, count, t_ms, 100.0f); // ignora t_ms = 0
+            _controlador->setSequence(angles, count, t_ms, 100.0f);
         } else {
             Serial.println("Secuencia F invalida.");
         }
@@ -140,7 +150,6 @@ void SyncMenu::executeCommand(String input) {
     }
     else if (cmd == 'R' || cmd == 'D' || cmd == 'T') {
         // Formato: R|D|T<paso%>,<t_escalon_ms>[,<pwm_max%>]
-        //   R = rampa ascendente, D = descendente, T = sube y baja (triangular)
         _controlador->stop();
         _planta->stopProfile();
 
@@ -160,7 +169,7 @@ void SyncMenu::executeCommand(String input) {
         }
     }
     else if (cmd == 'K') {
-        // Formato: K<kp>,<ki>,<kd>   (Ej: K60,45,40)
+        // Formato: K<kp>,<ki>,<kd>
         int c1 = input.indexOf(',');
         int c2 = (c1 != -1) ? input.indexOf(',', c1 + 1) : -1;
         int c3 = (c2 != -1) ? input.indexOf(',', c2 + 1) : -1;
@@ -176,7 +185,7 @@ void SyncMenu::executeCommand(String input) {
         printGains();
     }
     else if (cmd == 'L') {
-        // Formato: L<k1>,<k2>   ganancias del LQR en N m/rad y N m s/rad (Ej: L0.02865,0.005017)
+        // Formato: L<k1>,<k2>
         int c1 = input.indexOf(',');
         if (c1 != -1 && input.indexOf(',', c1 + 1) == -1) {
             _controlador->setLQR(input.substring(1, c1).toFloat(), input.substring(c1 + 1).toFloat());
@@ -185,11 +194,61 @@ void SyncMenu::executeCommand(String input) {
         }
         printGains();
     }
+    else if (cmd == 'M') {
+        // Modelo de referencia MRAC: M<wn>,<zeta>  (recalcula P y ganancias nominales k0)
+        int c1 = input.indexOf(',');
+        if (c1 != -1 && input.indexOf(',', c1 + 1) == -1) {
+            _controlador->setMRACModel(input.substring(1, c1).toFloat(),
+                                       input.substring(c1 + 1).toFloat());
+        } else {
+            Serial.println("Formato M invalido. Uso: M<wn>,<zeta>");
+        }
+        printMracParams();
+    }
+    else if (cmd == 'N') {
+        // Tasas de adaptacion MRAC: N<gx1>,<gx2>,<gr>[,<sigma>]
+        int c1 = input.indexOf(',');
+        int c2 = (c1 != -1) ? input.indexOf(',', c1 + 1) : -1;
+        int c3 = (c2 != -1) ? input.indexOf(',', c2 + 1) : -1;
+        int c4 = (c3 != -1) ? input.indexOf(',', c3 + 1) : -1;
+
+        if (c1 != -1 && c2 != -1 && c4 == -1) {
+            float gx1 = input.substring(1, c1).toFloat();
+            float gx2 = input.substring(c1 + 1, c2).toFloat();
+            float gr  = (c3 != -1) ? input.substring(c2 + 1, c3).toFloat()
+                                   : input.substring(c2 + 1).toFloat();
+            float sig = (c3 != -1) ? input.substring(c3 + 1).toFloat()
+                                   : _controlador->getMracSigma();
+            _controlador->setMRACGains(gx1, gx2, gr, sig);
+        } else {
+            Serial.println("Formato N invalido. Uso: N<gx1>,<gx2>,<gr>[,<sigma>]");
+        }
+        printMracParams();
+    }
+    else if (cmd == 'X') {
+        // Ganancias nominales iniciales MRAC: X (solo reset) o X<kx1_0>,<kx2_0>,<kr_0>
+        if (input.length() == 1) {
+            _controlador->resetMRACGains();
+        } else {
+            int c1 = input.indexOf(',');
+            int c2 = (c1 != -1) ? input.indexOf(',', c1 + 1) : -1;
+            int c3 = (c2 != -1) ? input.indexOf(',', c2 + 1) : -1;
+            if (c1 != -1 && c2 != -1 && c3 == -1) {
+                float kx1 = input.substring(1, c1).toFloat();
+                float kx2 = input.substring(c1 + 1, c2).toFloat();
+                float kr  = input.substring(c2 + 1).toFloat();
+                _controlador->setMRACNominal(kx1, kx2, kr);
+            } else {
+                Serial.println("Formato X invalido. Uso: X (reset) o X<kx1_0>,<kx2_0>,<kr_0>");
+            }
+        }
+        printMracParams();
+    }
     else if (cmd == 'G') {
         printGains();
     }
     else if (cmd == 'W') {
-        // Prefiltro de referencia: W -> automatico (Kp/Ki), W0 -> apagado, W<tau_s> -> manual
+        // Prefiltro de referencia: W -> automatico, W0 -> apagado, W<tau_s> -> manual
         _controlador->setPrefilter(input.length() > 1 ? input.substring(1).toFloat() : -1.0f);
         printGains();
     }
@@ -197,16 +256,15 @@ void SyncMenu::executeCommand(String input) {
         printLoopInfo();
     }
     else if (cmd == 'C') {
-        // Seleccion de controlador: C -> lista, C0 -> PID, C1..Cn -> H-inf (juegos de hinfCoeffs.h)
-        // Se puede cambiar con el lazo activo (cambio sin salto).
+        // Seleccion de controlador: C -> lista, C0 -> PID, C1..Cn -> H-inf, C4 -> LQR, C5 -> MRAC
         if (input.length() > 1) {
             String arg = input.substring(1);
             arg.trim();
             bool numero = arg.length() > 0;
             for (unsigned int i = 0; i < arg.length(); i++) numero = numero && isDigit(arg.charAt(i));
             if (!numero || !_controlador->setControllerType(arg.toInt())) {
-                Serial.printf("Controlador invalido: '%s'. Uso: C0 = PID, C1..C%d = H-inf, C%d = LQR\n",
-                              arg.c_str(), HINF_NUM_JUEGOS, CTRL_TIPO_LQR);
+                Serial.printf("Controlador invalido: '%s'. Uso: C0 = PID, C1..C%d = H-inf, C%d = LQR, C%d = MRAC\n",
+                              arg.c_str(), HINF_NUM_JUEGOS, CTRL_TIPO_LQR, CTRL_TIPO_MRAC);
             }
         }
         printControllers();
@@ -231,7 +289,7 @@ void SyncMenu::transmitData(uint32_t sampleTimeUs) {
     packet.tauCmd = _controlador->getTorqueCmd();
     packet.tauAplicado = _controlador->getTorqueAplicado();
 
-    // Estado: perfil de motor (1=escalon, 2/3/4=rampas) o secuencia de referencias PID (5)
+    // Estado: perfil de motor (1=escalon, 2/3/4=rampas) o secuencia de referencias (5)
     uint8_t estado = (uint8_t)_planta->getProfile();
     if (estado == 0 && _controlador->isSequenceActive()) estado = ESTADO_SECUENCIA;
     packet.estado = estado;

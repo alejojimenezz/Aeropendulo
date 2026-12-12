@@ -14,8 +14,8 @@ struct __attribute__((packed)) SensorDataPacket {
     float angulo;
     float ax, ay, az;
     float gx, gy, gz;
-    float ref;           // Referencia del PID en grados (NaN si no hay control activo)
-    float tauCmd;        // Torque pedido por el PID antes de saturar [N m] (NaN sin PID)
+    float ref;           // Referencia del controlador en grados (NaN si no hay control activo)
+    float tauCmd;        // Torque pedido antes de saturar [N m] (NaN sin control)
     float tauAplicado;   // Torque del modelo del motor con el PWM aplicado [N m]
     uint8_t estado;      // 0=ninguno, 1=escalon, 2=rampa, 3=rampa_desc, 4=rampa_ascdesc, 5=secuencia (F)
     uint8_t footer;      // 0xCC
@@ -30,6 +30,7 @@ private:
     void executeCommand(String input);
     void stopAll(bool eStop);
     void printGains();
+    void printMracParams();
     void printControllers();
     void printLoopInfo();
 

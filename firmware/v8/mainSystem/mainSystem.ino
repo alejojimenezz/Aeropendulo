@@ -8,31 +8,13 @@
 // ============================================================
 // TIEMPOS
 // ============================================================
-// Periodo FIJO del lazo de control. En cada tick, en este orden:
-//   1) se leen los sensores   2) corre el PID con dt = Ts   3) se envia la telemetria
-// Asi cada fila del CSV es exactamente la muestra que uso el controlador y el PWM que aplico.
-// 4 ms (250 Hz) queda cerca de los ~3.3 ms a los que corria el PID en v4 (con lo que se
-// sintonizo) y deja margen para las lecturas I2C. Usa el comando I para ver el tiempo de
-// ejecucion real antes de bajarlo.
 const uint32_t TS_CONTROL_US = 4000;
-
-// Telemetria: 1 paquete cada N ticks (1 -> 250 Hz con Ts = 4 ms)
 const uint32_t TELEMETRIA_CADA_N_TICKS = 1;
-
-// Ts de los perfiles de motor (rampas en lazo abierto)
 const uint32_t TS_PERFILES_MS = 10;
 
 // ============================================================
 // GANANCIAS DEL PID
 // ============================================================
-// Con gravedad compensada el lazo queda  theta'' = Kp*e + Ki*int(e) - Kd*theta' - (b/J)*theta'
-// -> polinomio caracteristico  s^3 + (Kd + b/J) s^2 + Kp s + Ki.
-// Ubicacion de polos: polo triple en s = -p  ->  Kp = 3p^2, Ki = p^3, Kd = 3p - b/J  (b/J = 1.5)
-//   p = 3 -> 27, 27, 7.5   (simulado: asentamiento ~2.3 s, sobrepico < 2 % con prefiltro)
-//   p = 4 -> 48, 64, 10.5  (mas rapido, ~1.8 s)
-// Antes (v4/v5 inicial): 60, 45, 40 -> polos lentos en -0.74 +- 0.76j, sobrepico 25-40 %.
-// Se cambian en caliente con K<kp>,<ki>,<kd>. El prefiltro de referencia (tau = Kp/Ki,
-// comando W) es lo que elimina el sobrepico: cancela el cero del PI en s = -Ki/Kp.
 const float KP_INICIAL = 27.0f;
 const float KI_INICIAL = 27.0f;
 const float KD_INICIAL = 7.5f;
@@ -40,32 +22,36 @@ const float KD_INICIAL = 7.5f;
 // ============================================================
 // GANANCIAS DEL LQR
 // ============================================================
-// K = lqr(A, B, Q, R) de lqr_aero.m (MATLAB Drive), con la gravedad compensada:
-//   A = [0 1; 0 -b/J], B = [0; 1/J], Q = diag(1/(10°)^2, 1/(2 rad/s)^2), R = 1/(0.005 N m)^2
-//   -> polos en -6.3 +- 4.9j rad/s  (equivale a un PD con Kp = K1/J = 64, Kd = K2/J = 11.2)
-// Ley: tau = mgl*sin(theta) + K1*(ref - theta) - K2*theta_dot. Se cambian en caliente con L<k1>,<k2>.
 const float LQR_K1_INICIAL = 0.02865f;    // [N m / rad]
 const float LQR_K2_INICIAL = 0.005017f;   // [N m s / rad]
 
 // ============================================================
+// HIPERPARAMETROS DEL MRAC DIRECTO
+// ============================================================
+// Modelo de referencia: xm'' + 2*zeta*wn*xm' + wn^2*xm = wn^2*ref  (comando M<wn>,<zeta>)
+// Adaptacion: tasas gamma y fuga sigma                             (comando N<gx1>,<gx2>,<gr>[,<sigma>])
+// Ganancias nominales iniciales k0                                 (comando X<kx1_0>,<kx2_0>,<kr_0>)
+const float MRAC_WN_INICIAL       = 4.0f;    // [rad/s]
+const float MRAC_ZETA_INICIAL     = 1.0f;    // [-]
+const float MRAC_GAMMA_X1_INICIAL = 0.03f;
+const float MRAC_GAMMA_X2_INICIAL = 0.01f;
+const float MRAC_GAMMA_R_INICIAL  = 0.03f;
+const float MRAC_SIGMA_INICIAL    = 0.05f;
+
+// ============================================================
 // REVERSA DEL MOTOR
 // ============================================================
-// false: el torque pedido se limita a >= 0 (la helice solo empuja hacia angulos positivos; para bajar
-//        se deja caer por gravedad). Es lo que supone el modelo de MATLAB (tau_min = 0).
-//        Consecuencia: por encima de ~150-180° no hay con que frenar si se pasa; no pedir 180°.
-// true : comportamiento de v6 (el motor invierte el giro cuando la ley pide torque negativo).
 const bool PERMITIR_REVERSA = false;
 
 // ============================================================
 // CONTROLADOR INICIAL
 // ============================================================
-// 0 = PID (por defecto, mismo comportamiento que v5)
-// 1 = H-inf 'skst'    : Hinf_SKST.m (S/KS/T + perturbacion de entrada, prefiltro 1/(0.755 s + 1)^2)
-// 2 = H-inf 'dido'    : Hinf_dido.m tal cual (planta sin retardo del motor)
-// 3 = H-inf 'retardo' : mismo diseño con el retardo de 50 ms del motor en la planta
-// 4 = LQR             : ganancias LQR_K1_INICIAL / LQR_K2_INICIAL (CTRL_TIPO_LQR)
-// Los juegos H-inf estan en hinfCoeffs.h (generado por python/analisis/hinf_coeficientes.py,
-// discretizado para TS_CONTROL_US = 4000). Se cambia en caliente con C<n>.
+// 0 = PID
+// 1 = H-inf 'skst'
+// 2 = H-inf 'dido'
+// 3 = H-inf 'retardo'
+// 4 = LQR  (CTRL_TIPO_LQR)
+// 5 = MRAC (CTRL_TIPO_MRAC)
 const int CONTROLADOR_INICIAL = 0;
 
 // ============================================================
@@ -91,9 +77,12 @@ void setup() {
   controlador.setSamplingTime(lazo.periodSec());
   controlador.setPID(KP_INICIAL, KI_INICIAL, KD_INICIAL);
   controlador.setLQR(LQR_K1_INICIAL, LQR_K2_INICIAL);
+  controlador.setMRACModel(MRAC_WN_INICIAL, MRAC_ZETA_INICIAL);
+  controlador.setMRACGains(MRAC_GAMMA_X1_INICIAL, MRAC_GAMMA_X2_INICIAL,
+                           MRAC_GAMMA_R_INICIAL, MRAC_SIGMA_INICIAL);
   controlador.setReversa(PERMITIR_REVERSA);
   if (!controlador.setControllerType(CONTROLADOR_INICIAL)) {
-    controlador.setControllerType(0);   // Ts distinto al de hinfCoeffs.h: se queda en PID
+    controlador.setControllerType(0);   // Ts distinto al de HINF_JUEGOS: se queda en PID
   }
 }
 
