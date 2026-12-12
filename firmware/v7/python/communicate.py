@@ -10,10 +10,17 @@ Guarda:
     telemetria/registros/registro_datos_<fecha>.csv     (todo lo recibido)
     telemetria/experimentos/<tipo>_<nn>_<fecha>.csv     (uno por rampa / secuencia F)
 
+Comandos locales (empiezan por '!', los resuelve el PC):
+    !T2V [paso,t_s,max]  -> ensayo de la curva Torque2Voltage: rampa de escalones de PWM (por
+                            defecto 5 % cada 15 s hasta 65 %, = R5,15000,65). Se guarda como
+                            torque2voltage_<nn>_<fecha>.csv; despues:
+                            python analisis/actualizar_torque2voltage.py
+
 Requiere: pyserial  (pip install pyserial  -- OJO: no el paquete 'serial')
 """
 import argparse
 import csv
+import math
 import os
 import struct
 import sys
@@ -67,6 +74,13 @@ CABECERAS_CSV = [
 ]
 CABECERAS_EXP = ["Tiempo_s"] + CABECERAS_CSV[:-1]
 NOMBRES_ESTADO = {1: "escalon", 2: "rampa", 3: "rampa_desc", 4: "rampa_ascdesc", 5: "secuencia"}
+ESTADO_RAMPA = 2
+
+# Ensayo Torque2Voltage (comando local !T2V): rampa ascendente de escalones de PWM
+ETIQUETA_T2V = "torque2voltage"
+T2V_PASO = 5.0        # % PWM por escalon
+T2V_T_ESCALON = 15.0  # s por escalon
+T2V_MAX = 65.0        # % PWM del ultimo escalon
 
 MENU = """
 ================================================
@@ -86,6 +100,9 @@ MENU = """
  Hxx / Axx      -> MANUAL horario / antihorario xx%
  S / E          -> Stop suave / Paro de emergencia
  Z              -> Calibrar ceros de sensores
+------------------------------------------------
+ !T2V [p,t,max] -> Ensayo Torque2Voltage: escalones de p% cada t s hasta max%
+                   (por defecto 5,15,65). Luego: analisis/actualizar_torque2voltage.py
 ================================================
 """
 
@@ -169,7 +186,44 @@ def elegir_puerto(pedido=None):
 # ---------------------------------------------------------------------------
 # Envio de comandos (hilo de teclado)
 # ---------------------------------------------------------------------------
-def enviar_comandos(esp32):
+def comando_t2v(argumentos):
+    """Argumentos de '!T2V[paso,t_s,max]' -> (comando 'R<paso>,<t_ms>,<max>', n escalones, duracion s),
+    o None si son invalidos. Los que falten toman el valor por defecto."""
+    valores = [T2V_PASO, T2V_T_ESCALON, T2V_MAX]
+    texto = argumentos.replace(" ", "")
+    if texto:
+        try:
+            partes = [float(x) for x in texto.split(",")]
+        except ValueError:
+            return None
+        if len(partes) > 3:
+            return None
+        valores[:len(partes)] = partes
+    paso, t_s, maximo = valores
+    if not (0 < paso <= maximo <= 100 and t_s > 0):
+        return None
+    n = math.ceil(maximo / paso - 1e-4)          # igual que plantStatus::startRamp
+    return f"R{paso:g},{round(t_s * 1000)},{maximo:g}", n, n * t_s
+
+
+def comando_local(comando, exp):
+    """Comandos que empiezan por '!': los resuelve el PC. Devuelve lo que hay que mandar al ESP32 o None."""
+    if comando[1:4].upper() == "T2V":
+        r = comando_t2v(comando[4:])
+        if r is None:
+            sys.stdout.write("\n[!] Uso: !T2V [paso%,t_escalon_s,pwm_max%]   (Ej: !T2V  o  !T2V5,15,65)\n")
+            return None
+        cmd, n, dur = r
+        exp.etiqueta_siguiente = ETIQUETA_T2V
+        sys.stdout.write(
+            f"\n[T2V] Ensayo Torque2Voltage: {n} escalones, {dur:.0f} s ({dur / 60:.1f} min) -> {cmd}\n"
+            "      Deja el pendulo quieto y sin tocar hasta que termine.\n")
+        return cmd
+    sys.stdout.write(f"\n[!] Comando local desconocido: {comando}   (disponibles: !T2V)\n")
+    return None
+
+
+def enviar_comandos(esp32, exp):
     while True:
         try:
             comando = input().strip()
@@ -177,6 +231,10 @@ def enviar_comandos(esp32):
             break
         if not comando:
             continue
+        if comando.startswith("!"):
+            comando = comando_local(comando, exp)
+            if comando is None:
+                continue
         try:
             esp32.write((comando + "\n").encode("ascii"))
         except (serial.SerialException, UnicodeEncodeError) as e:
@@ -197,8 +255,10 @@ class GrabadorExperimentos:
         self.estado = 0
         self.ts_inicio = 0
         self.nombre = ""
+        self.etiqueta = ""
         self.muestras = 0
         self.contador = 0
+        self.etiqueta_siguiente = None   # la pone un comando local (!T2V) para nombrar la proxima rampa
 
     def procesar(self, estado, timestamp, fila):
         # Cambio de tipo de perfil (p. ej. rampa -> secuencia sin pasar por 0): nuevo archivo
@@ -215,6 +275,10 @@ class GrabadorExperimentos:
         self.contador += 1
         fecha = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         etiqueta = NOMBRES_ESTADO.get(estado, f"perfil{estado}")
+        if self.etiqueta_siguiente and estado == ESTADO_RAMPA:
+            etiqueta = self.etiqueta_siguiente
+        self.etiqueta_siguiente = None
+        self.etiqueta = etiqueta
         self.nombre = os.path.join(self.directorio, f"{etiqueta}_{self.contador:02d}_{fecha}.csv")
         self.archivo = open(self.nombre, mode="w", newline="")
         self.escritor = csv.writer(self.archivo)
@@ -228,6 +292,9 @@ class GrabadorExperimentos:
         if self.archivo is not None:
             self.archivo.close()
             sys.stdout.write(f"\n[EXP] Fin. {self.muestras} muestras en {os.path.basename(self.nombre)}\n")
+            if self.etiqueta == ETIQUETA_T2V:
+                sys.stdout.write("[T2V] Ahora:  python analisis/actualizar_torque2voltage.py"
+                                 "   (--dry-run para ver el ajuste sin tocar el firmware)\n")
         self.archivo = None
         self.escritor = None
         self.estado = 0
@@ -367,7 +434,7 @@ def main():
             print("Presiona Ctrl+C para detener y guardar de forma segura.")
             print(MENU)
 
-            threading.Thread(target=enviar_comandos, args=(esp32,), daemon=True).start()
+            threading.Thread(target=enviar_comandos, args=(esp32, exp), daemon=True).start()
 
             lector = LectorTramas(esp32)
             tiempo_inicio = time.time()
