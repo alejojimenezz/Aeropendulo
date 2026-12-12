@@ -67,6 +67,7 @@ cabeceras_csv = [
 cabeceras_exp = ["Tiempo_s"] + [c for c in cabeceras_csv if c != "Estado"]
 NOMBRES_ESTADO = {1: "escalon", 2: "rampa", 3: "rampa_desc", 4: "rampa_ascdesc", 5: "secuencia"}
 
+
 # Estado del experimento en curso
 archivo_exp = None
 escritor_exp = None
@@ -104,6 +105,10 @@ paquetes_recibidos = 0
 tiempo_inicio = None
 puerto = elegir_puerto()
 
+paquetes_recibidos = 0
+tiempo_inicio = None
+puerto = elegir_puerto()
+
 try:
     esp32 = serial.Serial(puerto, BAUD_RATE)
     time.sleep(0.5) 
@@ -124,7 +129,7 @@ try:
         print(" R paso,t_ms[,max] -> RAMPA ascendente:  sube paso% cada t_ms ms (Ej: R5,2000 o R5,2000,80)")
         print(" D paso,t_ms[,max] -> RAMPA descendente: baja de max a paso (Ej: D5,2000)")
         print(" T paso,t_ms[,max] -> RAMPA sube y baja: asciende y luego desciende (Ej: T5,2000)")
-        print(" F a1,a2,..,an,t_ms -> SECUENCIA PID: cada ref. dura t_ms (Ej: F20,30,50,70,10,2000)")
+
         print(" Hxx / Axx    -> MANUAL: Horario/Antihorario xx%")
         print(" S / E        -> Stop Suave / Paro de Emergencia")
         print(" Z            -> Calibrar Ceros de Sensores")
