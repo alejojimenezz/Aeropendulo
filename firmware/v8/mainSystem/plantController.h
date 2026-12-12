@@ -4,10 +4,10 @@
 #include <Arduino.h>
 #include "plantStatus.h"
 
+// >>> HINF GENERADO por python/analisis/hinf_coeficientes.py: no editar a mano entre estos marcadores
 // ===========================================================================
 // COEFICIENTES H-INFINITO (antes en hinfCoeffs.h)
 // ===========================================================================
-// ARCHIVO GENERADO por python/analisis/hinf_coeficientes.py.
 // Controladores H-infinito discretizados por ZOH. Juego i -> comando C<i+1>:
 //   skst (Hinf_SKST.m, k0 = 0), dido (Hinf_dido.m), retardo (dido + motor de 50 ms).
 //
@@ -94,6 +94,7 @@ static const HinfCoeffs HINF_JUEGOS[] = {
 };
 
 static const int HINF_NUM_JUEGOS = sizeof(HINF_JUEGOS) / sizeof(HINF_JUEGOS[0]);
+// <<< HINF GENERADO
 
 // ===========================================================================
 // VARIABLES DE ESTADO COMPARTIDAS POR TODOS LOS CONTROLADORES

@@ -1,7 +1,7 @@
 """
 Simulador del controlador H-inf del firmware v8 (comandos C1..C3) frente al PID.
 
-Lee los coeficientes de mainSystem/hinfCoeffs.h (los mismos que se flashean) y replica
+Lee los coeficientes de mainSystem/plantController.h (los mismos que se flashean) y replica
 plantController.cpp::HinfController:
     e   = ref_filtrada - theta
     uK  = D*e + cS*xs + CF.xf
@@ -27,13 +27,13 @@ import matplotlib.pyplot as plt
 import simular_pid as sp
 
 RUTA_COEFS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
-                                           "mainSystem", "hinfCoeffs.h"))
+                                           "mainSystem", "plantController.h"))
 
 
 def leer_coeficientes(ruta=RUTA_COEFS):
-    """Parsea HINF_JUEGOS[] de hinfCoeffs.h -> lista de dicts."""
-    texto = open(ruta).read()
-    cuerpo = texto[texto.index("HINF_JUEGOS[] = {"):]
+    """Parsea HINF_JUEGOS[] de plantController.h -> lista de dicts."""
+    texto = open(ruta, encoding="utf-8").read()
+    cuerpo = texto[texto.index("HINF_JUEGOS[] = {"):texto.index("HINF_NUM_JUEGOS =")]
     juegos = []
     for bloque in re.findall(r'\{\s*//[^\n]*\n(.*?)\n    \}', cuerpo, re.S):
         nombre = re.search(r'"([^"]+)"', bloque).group(1)
@@ -120,7 +120,7 @@ def main():
     if args.juego:
         juegos = [j for j in juegos if j["nombre"] in args.juego]
         if not juegos:
-            raise SystemExit("Juego no encontrado en hinfCoeffs.h")
+            raise SystemExit("Juego no encontrado en plantController.h")
     pasos = [tuple(float(x) for x in p.split(":")) for p in args.pasos]
     kw = dict(lag=args.lag, fric=args.fric, mgl_real=args.mgl_real, reversa=args.reversa)
 

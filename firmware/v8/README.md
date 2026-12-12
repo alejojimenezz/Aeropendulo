@@ -9,11 +9,11 @@ Con `C0` (por defecto) el firmware se comporta igual que v7. Ver [H∞ SKST (C1)
 v8/
 ├── mainSystem/              Sketch de Arduino (ESP32). Abrir mainSystem.ino
 │   ├── mainSystem.ino       Pines, Ts del lazo, ganancias iniciales del PID y del LQR, controlador inicial
-│   ├── hinfCoeffs.h         Coeficientes del H∞ discretizado (GENERADO por hinf_coeficientes.py)
 │   ├── loopTimer.h          Planificador de periodo fijo (Ts) con estadísticas
 │   ├── systemConfig.*       Serial, MCPWM (puente H TB6612), I2C, SD
 │   ├── plantStatus.*        Sensores (AS5600 + MPU6050), motor y perfiles (rampas)
 │   ├── plantController.*    PID, H∞ o LQR en torque + compensación de gravedad, secuencias F
+│   │                        (+ coeficientes H∞ entre marcadores HINF GENERADO, los escribe hinf_coeficientes.py)
 │   └── syncMenu.*           Comandos por serial y paquete binario de telemetría
 ├── python/
 │   ├── communicate.py       Captura + consola de comandos (detecta el puerto)
@@ -23,10 +23,10 @@ v8/
 │       ├── actualizar_torque2voltage.py   Ajusta K_TORQUE/V_DZ del último ensayo !T2V y los escribe en el firmware
 │       ├── curva_torque_rampa.py   Curva V→τ del motor desde una rampa R (+ TORQUE_SAT)
 │       ├── simular_pid.py          Simulador del lazo con PID (probar ganancias antes de flashear)
-│       ├── simular_hinf.py         Simulador del lazo con H∞ (lee hinfCoeffs.h) vs PID
+│       ├── simular_hinf.py         Simulador del lazo con H∞ (lee plantController.h) vs PID
 │       ├── hinf_skst_exportar.m    Diseño de Hinf_SKST.m en MATLAB → hinf_skst_K.json (K del juego skst)
 │       ├── hinf_skst_K.json        K(s) de Hinf_SKST.m (GENERADO por hinf_skst_exportar.m)
-│       ├── hinf_coeficientes.py    skst (del JSON) + síntesis d_i/d_o → hinfCoeffs.h (requiere control + slycot)
+│       ├── hinf_coeficientes.py    skst (del JSON) + síntesis d_i/d_o → bloque H∞ de plantController.h (requiere control + slycot)
 │       ├── friccion_viscosa.py     Decremento logarítmico de la respuesta libre
 │       └── Pendientes_V2T.py       Ajuste V→τ antiguo (LUT de v4)
 └── telemetria/
@@ -162,7 +162,7 @@ W1 = (s/3 + 1.2)/(s + 0.012)    W2 = 20° / margen de torque a 50°    W3 = wI =
 ```bash
 cd firmware/v8/python/analisis
 "C:/Program Files/MATLAB/R2025b/bin/matlab" -batch "hinf_skst_exportar"   # requiere Robust Control Toolbox
-uv run --python 3.12 --with control --with slycot python hinf_coeficientes.py   # reescribe hinfCoeffs.h
+uv run --python 3.12 --with control --with slycot python hinf_coeficientes.py   # reescribe el bloque H∞ de plantController.h
 ```
 
 Primera prueba sugerida: `C1`, `W0`, `P50,70`, luego `F50,30,70,40,80,10000` (perfil de `Hinf_SKST.m`).
@@ -203,6 +203,9 @@ Los scripts de Python (`visualizador.py`, `simular_*.py`) siguen con `MGL = 0.01
 - `hinf_coeficientes.py` lee el K del juego `skst` de `hinf_skst_K.json` (MATLAB) y sintetiza los otros dos;
   `simular_hinf.py` entiende el campo nuevo y simula el prefiltro de 2º orden.
 - Telemetría: **sin cambios** (mismo paquete de 52 bytes).
+- Los coeficientes H∞ viven en `plantController.h` (antes `hinfCoeffs.h`), entre los marcadores `// >>> HINF GENERADO` y
+  `// <<< HINF GENERADO`. `hinf_coeficientes.py` reescribe solo ese bloque y `simular_hinf.py` lo lee de ahí
+  (antes seguían apuntando a `hinfCoeffs.h`, que ya no existía).
 - **Timeout de I2C de 2 ms** (antes el de defecto del ESP32, 50 ms). Con el motor en marcha el ruido traba el
   bus: en los registros de v7 había huecos de **exactamente 12–13 paquetes (~50 ms)**, ~30 por cada 1000
   muestras con motor y ~0.2 sin motor, con un overrun del lazo en cada uno (el ESP32 se quedaba esperando el
@@ -257,7 +260,7 @@ Primera prueba sugerida: `C4`, `P50,70`, luego `F40,60,50,30,50,3000`. Compara c
 ## Historial: cambios de v7 respecto a v6
 
 - Controlador LQR (`C3` en v7, `C4` en v8) y comando `L<k1>,<k2>`. `G` y `C` lo muestran.
-- `CTRL_TIPO_LQR = HINF_NUM_JUEGOS + 1`: si se agregan juegos H∞ en `hinfCoeffs.h`, el número del LQR se corre.
+- `CTRL_TIPO_LQR = HINF_NUM_JUEGOS + 1`: si se agregan juegos H∞ en `HINF_JUEGOS`, el número del LQR se corre.
 - Python: menú de `communicate.py` con `C3` y `L`.
 - Telemetría: **sin cambios** (mismo paquete de 52 bytes).
 - **Mediana de 3 en el gyro** (antes del filtro EMA). El MPU6050 da lecturas falsas de una sola muestra
@@ -295,7 +298,7 @@ Con la gravedad compensada la planta queda `1/(J s² + b s)`. El resorte virtual
 diseño en cualquier ángulo**, no solo en 50° (el `.slx` usaba un feedforward constante `mgl·sin 50°`, que solo
 vale cerca de 50°).
 
-K(z) se implementa como (ver `hinfCoeffs.h`):
+K(z) se implementa como (ver `HINF_JUEGOS` en `plantController.h`):
 
 ```
 uK = D·e + cS·xs + CF·xf
@@ -305,7 +308,7 @@ xf ← AF·xf + BF·e      resto de K, forma modal real
 
 - Los modos que `hinfsyn` deja a −1e9 rad/s y el par polo-cero en −2000 rad/s se residualizan (se suman a D).
   El K que queda es de orden 2 (`dido`) o 3 (`retardo`).
-- Se discretiza por ZOH con Ts = 4 ms. `hinfCoeffs.h` guarda el Ts usado y el firmware se niega a usar el H∞ si
+- Se discretiza por ZOH con Ts = 4 ms. `HINF_JUEGOS` guarda el Ts usado y el firmware se niega a usar el H∞ si
   `TS_CONTROL_US` es otro (regenerar con `hinf_coeficientes.py`).
 - **Anti-windup**: el modo lento no avanza mientras la salida satura en la dirección del error (igual que la
   integral del PID) y se limita a 2.5× el torque disponible.
@@ -328,7 +331,7 @@ Para cambiar pesos o agregar juegos: editar `JUEGOS` en `python/analisis/hinf_co
 
 ```bash
 cd firmware/v8/python/analisis
-uv run --python 3.12 --with control --with slycot python hinf_coeficientes.py    # reescribe mainSystem/hinfCoeffs.h
+uv run --python 3.12 --with control --with slycot python hinf_coeficientes.py    # reescribe el bloque H∞ de mainSystem/plantController.h
 ```
 
 ### Simulación (`simular_hinf.py`, misma planta que `simular_pid.py`)

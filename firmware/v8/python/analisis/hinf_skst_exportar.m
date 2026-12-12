@@ -5,7 +5,7 @@
 %   Sincronizado con Hinf_SKST.m del 2026-12-12 03:45 (r_step = 20 deg, sin prefiltro).
 %
 %   Salida: hinf_skst_K.json (junto a este archivo) con K(s) en espacio de estados. Lo lee
-%   hinf_coeficientes.py, que separa, discretiza y escribe mainSystem/hinfCoeffs.h (juego
+%   hinf_coeficientes.py, que separa, discretiza y escribe mainSystem/plantController.h (juego
 %   'skst' = comando C1). Sin prefiltro (1 GDL): tr_prefiltro = 0 en el JSON, asi que con
 %   W auto el firmware tampoco filtra la referencia para este juego.
 %

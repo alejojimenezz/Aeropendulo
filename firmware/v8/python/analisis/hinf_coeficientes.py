@@ -1,7 +1,7 @@
 """
 Sintesis H-infinito y exportacion de coeficientes al firmware v8.
 
-Genera mainSystem/hinfCoeffs.h con los juegos discretizados a Ts = 4 ms, en este orden
+Escribe en mainSystem/plantController.h (entre los marcadores HINF GENERADO) los juegos discretizados a Ts = 4 ms, en este orden
 (el orden fija el comando C<n>):
   C1 'skst'    : Hinf_SKST.m (S/KS/T + perturbacion de entrada, gravedad compensada, sin
                  resorte virtual). K se sintetiza en MATLAB (hinf_skst_exportar.m, necesita
@@ -199,8 +199,8 @@ def bloque_cpp(j, c):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Sintesis H-inf y exportacion a hinfCoeffs.h")
-    ap.add_argument("--no-escribir", action="store_true", help="no escribir mainSystem/hinfCoeffs.h")
+    ap = argparse.ArgumentParser(description="Sintesis H-inf y exportacion a plantController.h")
+    ap.add_argument("--no-escribir", action="store_true", help="no escribir mainSystem/plantController.h")
     args = ap.parse_args()
 
     bloques = []
@@ -221,11 +221,10 @@ def main():
         print(f"  discreto: D={c['D']:.6f} aS={c['aS']:.8f} bS={c['bS']:.6e} cS={c['cS']:.6f} nF={c['AF'].shape[0]}")
         bloques.append(bloque_cpp(j, c))
 
-    cabecera = f"""#ifndef HINFCOEFFS_H
-#define HINFCOEFFS_H
-
+    bloque = f"""// >>> HINF GENERADO por python/analisis/hinf_coeficientes.py: no editar a mano entre estos marcadores
 // ===========================================================================
-// ARCHIVO GENERADO por python/analisis/hinf_coeficientes.py -- no editar a mano.
+// COEFICIENTES H-INFINITO (antes en hinfCoeffs.h)
+// ===========================================================================
 // Controladores H-infinito discretizados por ZOH. Juego i -> comando C<i+1>:
 //   skst (Hinf_SKST.m, k0 = 0), dido (Hinf_dido.m), retardo (dido + motor de 50 ms).
 //
@@ -238,7 +237,6 @@ def main():
 //
 // Los coeficientes solo valen para el Ts con el que se discretizaron (tsDiseno).
 // ===========================================================================
-
 #define HINF_MAX_FAST {HINF_MAX_FAST}
 
 struct HinfCoeffs {{
@@ -260,17 +258,31 @@ static const HinfCoeffs HINF_JUEGOS[] = {{
 }};
 
 static const int HINF_NUM_JUEGOS = sizeof(HINF_JUEGOS) / sizeof(HINF_JUEGOS[0]);
-
-#endif
+// <<< HINF GENERADO
 """
     if args.no_escribir:
-        print("\n" + cabecera)
+        print("\n" + bloque)
         return
-    ruta = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
-                                         "mainSystem", "hinfCoeffs.h"))
-    with open(ruta, "w") as fh:
-        fh.write(cabecera)
-    print(f"\nEscrito {ruta}")
+    escribir_bloque(RUTA_FIRMWARE, bloque)
+    print(f"\nActualizado el bloque H-inf de {RUTA_FIRMWARE}")
+
+
+RUTA_FIRMWARE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
+                                              "mainSystem", "plantController.h"))
+MARCA_INICIO = "// >>> HINF GENERADO"
+MARCA_FIN = "// <<< HINF GENERADO"
+
+
+def escribir_bloque(ruta, bloque):
+    """Reemplaza en ruta todo lo que hay entre MARCA_INICIO y MARCA_FIN (marcadores incluidos)."""
+    with open(ruta, encoding="utf-8") as fh:
+        texto = fh.read()
+    if texto.count(MARCA_INICIO) != 1 or texto.count(MARCA_FIN) != 1:
+        raise SystemExit(f"{ruta}: no se encontraron los marcadores '{MARCA_INICIO}' / '{MARCA_FIN}'")
+    i = texto.index(MARCA_INICIO)
+    j = texto.index("\n", texto.index(MARCA_FIN)) + 1
+    with open(ruta, "w", encoding="utf-8") as fh:
+        fh.write(texto[:i] + bloque + texto[j:])
 
 
 if __name__ == "__main__":
