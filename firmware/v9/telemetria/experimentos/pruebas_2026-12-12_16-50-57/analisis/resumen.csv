@@ -1,0 +1,6 @@
+controlador,nombre,duracion_s,muestras,rms_e,iae,sobrepico_medio,sobrepico_max,t_subida_medio,t_establec_medio,pasos_sin_establecer,e_ss_medio_abs,saturacion_pct,chatter_pwm,prueba,archivo
+0,PID,79.9960,20000,8.7002,300.3032,41.5043,82.7988,0.4250,3.1060,0,0.2051,0.0550,0.5777,C0 PID,prueba_C0_pid_02_2026-12-12_16-51-05.csv
+1,H∞ skst,79.9960,20000,11.1063,516.9879,25.0898,92.7052,1.9550,5.2460,4,2.1907,0.0000,0.6621,C1 H∞ skst,prueba_C1_hinf_skst_03_2026-12-12_16-52-42.csv
+5,LQR,79.9960,20000,7.0245,261.5211,33.8546,60.3774,0.2930,1.8920,4,1.5498,2.4600,1.1007,C5 LQR,prueba_C5_lqr_04_2026-12-12_16-54-39.csv
+6,MRAC,79.9960,20000,10.8705,389.8877,19.3769,81.1859,1.0490,3.4195,0,0.4073,0.2300,0.4717,C6 MRAC,prueba_C6_mrac_05_2026-12-12_16-56-11.csv
+7,MRAC σ,79.9920,19999,10.7586,372.8613,17.1615,65.5172,1.0425,3.2400,0,0.2625,0.2450,0.4102,C7 MRAC σ,prueba_C7_mrac_sigma_06_2026-12-12_16-58-06.csv
