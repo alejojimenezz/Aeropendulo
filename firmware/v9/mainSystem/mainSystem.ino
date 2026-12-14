@@ -51,7 +51,7 @@ const bool PERMITIR_REVERSA = false;
 // ============================================================
 // 0 = PID
 // 1 = H-inf 'skst'
-// 2 = H-inf 'dido'
+// 2 = H-inf 'skst2' (skst re-sintonizado con barrido_hinf_skst.py; reemplaza a 'dido')
 // 3 = H-inf 'retardo'
 // 4 = H-inf 'rapido' (Hinf_SKST_rapido.m + prefiltro de 2o orden)
 // 5 = LQR  (CTRL_TIPO_LQR)

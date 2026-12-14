@@ -28,6 +28,7 @@ import csv
 import math
 import os
 import queue
+import socket
 import re
 import struct
 import sys
@@ -46,7 +47,8 @@ if not hasattr(serial, "Serial"):
     sys.exit("Esta instalado el paquete 'serial' en vez de 'pyserial'.\n"
              "Arreglalo con:  pip uninstall serial  &&  pip install pyserial")
 
-BAUD_RATE = 921600
+BAUD_RATE = 460800
+PUERTO_CMD = 8765   # puerto TCP local (127.0.0.1) para que otros scripts manden comandos (ensayo_simulado.py)
 
 # ---------------------------------------------------------------------------
 # Rutas
@@ -95,7 +97,7 @@ ESTADO_SECUENCIA = 5
 CONTROLADORES = {
     0: ("PID", "pid"),
     1: ("H-inf skst", "hinf_skst"),
-    2: ("H-inf dido", "hinf_dido"),
+    2: ("H-inf skst2", "hinf_skst2"),
     3: ("H-inf retardo", "hinf_retardo"),
     4: ("H-inf rapido", "hinf_rapido"),
     5: ("LQR", "lqr"),
@@ -116,7 +118,7 @@ MENU = """
       MENU DE CONTROL (firmware v9)
 ================================================
  P xx[,yy]      -> Control: ir a xx grados (-55 a 180) con yy% PWM max (Ej: P90,50)
- C[n]           -> Controlador: C lista, C0 PID, C1 H-inf 'skst', C2 H-inf 'dido', C3 H-inf 'retardo', C4 H-inf 'rapido', C5 LQR, C6 MRAC, C7 MRAC sigma
+ C[n]           -> Controlador: C lista, C0 PID, C1 H-inf 'skst', C2 H-inf 'skst2', C3 H-inf 'retardo', C4 H-inf 'rapido', C5 LQR, C6 MRAC, C7 MRAC sigma
  M<wm>,<zm>     -> MRAC: modelo de referencia (Ej: M2.5,0.9)
  N<gx>,<gr>,<gth> -> MRAC: hiperparametros gamma (Ej: N10,10,50)
  Y<sigma>       -> MRAC: modificacion sigma de C7 (Ej: Y0.001). C6 <-> C7 conserva lo aprendido
@@ -445,20 +447,69 @@ def enviar_comandos(esp32, exp):
                 sesion.abortar()                  # aborta la prueba en curso (y frena el motor)
                 if comando.upper() == "Q":
                     comando = "S"
-        if not comando:
-            continue
-        if comando.startswith("!"):
-            comando = comando_local(comando, exp, esp32)
-            if comando is None:
-                continue
-        try:
-            with _LOCK_ENVIO:
-                esp32.write((comando + "\n").encode("ascii"))
-        except (serial.SerialException, UnicodeEncodeError) as e:
-            sys.stdout.write(f"\n[!] No se pudo enviar '{comando}': {e}\n")
-            continue
-        sys.stdout.write(f"\033[A\r> Comando enviado: {comando.upper()}" + " " * 20 + "\n")
-        sys.stdout.flush()
+        if despachar(comando, esp32, exp):
+            sys.stdout.write(f"\033[A\r> Comando enviado: {comando.upper()}" + " " * 20 + "\n")
+            sys.stdout.flush()
+
+
+def despachar(comando, esp32, exp):
+    """Resuelve un comando ('!' locales incluidos) y lo manda al ESP32. True si se envio algo."""
+    if not comando:
+        return False
+    if comando.startswith("!"):
+        comando = comando_local(comando, exp, esp32)
+        if comando is None:
+            return False
+    try:
+        with _LOCK_ENVIO:
+            esp32.write((comando + "\n").encode("ascii"))
+    except (serial.SerialException, UnicodeEncodeError) as e:
+        sys.stdout.write(f"\n[!] No se pudo enviar '{comando}': {e}\n")
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Puerto de comandos local (TCP en 127.0.0.1): otros scripts (ensayo_simulado.py) mandan comandos
+# mientras communicate.py tiene el puerto serie. Una linea por comando, una linea de respuesta:
+#   <comando>        -> se manda como si se escribiera en el teclado  -> "OK" / "ERROR ..."
+#   ?ULTIMO          -> ruta y muestras del ultimo CSV de experimento cerrado -> "<ruta>|<muestras>"
+#   ?GRABANDO        -> "1" si hay un CSV de experimento abierto, "0" si no
+# ---------------------------------------------------------------------------
+def servidor_comandos(esp32, exp, puerto):
+    try:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", puerto))
+        srv.listen(2)
+    except OSError as e:
+        sys.stdout.write(f"\n[!] No se pudo abrir el puerto de comandos {puerto}: {e}\n")
+        return
+    sys.stdout.write(f"[CMD] Puerto de comandos local: 127.0.0.1:{puerto}\n")
+    while True:
+        con, _ = srv.accept()
+        threading.Thread(target=_atender, args=(con, esp32, exp), daemon=True).start()
+
+
+def _atender(con, esp32, exp):
+    with con, con.makefile("rw", encoding="utf-8", newline="\n") as f:
+        for linea in f:
+            cmd = linea.strip()
+            if cmd.upper() == "?ULTIMO":
+                ruta, n = exp.ultimo
+                resp = f"{ruta or ''}|{n}"
+            elif cmd.upper() == "?GRABANDO":
+                resp = "1" if exp.archivo is not None else "0"
+            elif exp.sesion is not None and exp.sesion.is_alive():
+                resp = "ERROR hay una bateria !PRUEBAS en curso"
+            elif despachar(cmd, esp32, exp):
+                sys.stdout.write(f"\n> [script] {cmd}\n")
+                sys.stdout.flush()
+                resp = "OK"
+            else:
+                resp = "ERROR no enviado"
+            f.write(resp + "\n")
+            f.flush()
 
 
 # ---------------------------------------------------------------------------
@@ -654,6 +705,8 @@ def main():
     ap.add_argument("puerto", nargs="?", help="Puerto serie (ej. COM5). Si se omite, se detecta.")
     ap.add_argument("--baud", type=int, default=BAUD_RATE, help=f"Baudios (default {BAUD_RATE})")
     ap.add_argument("--listar", action="store_true", help="Solo listar los puertos y salir")
+    ap.add_argument("--puerto-cmd", type=int, default=PUERTO_CMD,
+                    help=f"Puerto TCP local para comandos de otros scripts (default {PUERTO_CMD}, 0 = desactivado)")
     args = ap.parse_args()
 
     if args.listar:
@@ -691,6 +744,9 @@ def main():
             print(MENU)
 
             threading.Thread(target=enviar_comandos, args=(esp32, exp), daemon=True).start()
+            if args.puerto_cmd:
+                threading.Thread(target=servidor_comandos, args=(esp32, exp, args.puerto_cmd),
+                                 daemon=True).start()
 
             lector = LectorTramas(esp32)
             tiempo_inicio = time.time()

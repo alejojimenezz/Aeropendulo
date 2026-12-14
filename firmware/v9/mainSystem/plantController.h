@@ -9,7 +9,7 @@
 // COEFICIENTES H-INFINITO (antes en hinfCoeffs.h)
 // ===========================================================================
 // Controladores H-infinito discretizados por ZOH. Juego i -> comando C<i+1>:
-//   skst (Hinf_SKST.m, k0 = 0), dido (Hinf_dido.m), retardo (dido + motor de 50 ms),
+//   skst (Hinf_SKST.m, k0 = 0), skst2 (skst re-sintonizado, k0 = 0), retardo (Hinf_dido.m + motor de 50 ms),
 //   rapido (Hinf_SKST_rapido.m, k0 = 0, prefiltro de 2o orden).
 //
 //   e  = ref - theta                [rad]
@@ -56,21 +56,21 @@ static const HinfCoeffs HINF_JUEGOS[] = {
         0.000000000e+00f,   // tauPrefiltro auto [s]
         1   // ordenPrefiltro (1 o 2 polos iguales)
     },
-    {   // Hinf_dido.m tal cual (sin retardo del motor)
-        "dido",
+    {   // skst re-sintonizado (barrido_hinf_skst.py): wb1=3.5, Wd x2, W3 tauU=0.3 r_inf=1.2
+        "skst2",
         4.000000000e-03f,   // tsDiseno [s]
-        6.885875125e-03f,   // k0 resorte virtual [N m/rad]
-        5.569600451e-02f,   // D [N m/rad]
-        9.999880001e-01f, 3.999976000e-03f, 3.249282375e-02f,   // aS, bS, cS (modo lento)
-        1,   // nF
+        0.000000000e+00f,   // k0 resorte virtual [N m/rad]
+        3.370525600e-02f,   // D [N m/rad]
+        9.998600098e-01f, 3.999720013e-03f, 7.447247414e-03f,   // aS, bS, cS (modo lento)
+        2,   // nF
         {
-            {9.305323048e-01f, 0.000000000e+00f, 0.000000000e+00f, 0.000000000e+00f},
-            {0.000000000e+00f, 0.000000000e+00f, 0.000000000e+00f, 0.000000000e+00f},
+            {9.507413965e-01f, 0.000000000e+00f, 0.000000000e+00f, 0.000000000e+00f},
+            {0.000000000e+00f, 9.803037698e-01f, 0.000000000e+00f, 0.000000000e+00f},
             {0.000000000e+00f, 0.000000000e+00f, 0.000000000e+00f, 0.000000000e+00f},
             {0.000000000e+00f, 0.000000000e+00f, 0.000000000e+00f, 0.000000000e+00f}
         },
-        {3.859397564e-03f, 0.000000000e+00f, 0.000000000e+00f, 0.000000000e+00f},
-        {-8.771040912e-01f, 0.000000000e+00f, 0.000000000e+00f, 0.000000000e+00f},
+        {-8.207924557e-03f, 5.778123506e-03f, 0.000000000e+00f, 0.000000000e+00f},
+        {1.748435636e-01f, 6.588771652e-03f, 0.000000000e+00f, 0.000000000e+00f},
         5.000000000e-01f,   // tauPrefiltro auto [s]
         1   // ordenPrefiltro (1 o 2 polos iguales)
     },
@@ -106,7 +106,7 @@ static const HinfCoeffs HINF_JUEGOS[] = {
             {0.000000000e+00f, 0.000000000e+00f, 0.000000000e+00f, 0.000000000e+00f}
         },
         {2.399205471e-03f, -1.249932727e-02f, -9.376445571e-05f, 0.000000000e+00f},
-        {4.555654886e-08f, -2.486124784e-01f, -5.799440254e-01f, 0.000000000e+00f},
+        {4.555655073e-08f, -2.486124791e-01f, -5.799440251e-01f, 0.000000000e+00f},
         5.000000000e-01f,   // tauPrefiltro auto [s]
         2   // ordenPrefiltro (1 o 2 polos iguales)
     }

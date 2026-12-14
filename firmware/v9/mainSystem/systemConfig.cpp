@@ -9,7 +9,7 @@ SystemConfig::SystemConfig(byte* spiPins, byte* i2cPins, byte* mPins, byte stbyP
     _pinSTBY = stbyPin;
     _i2cAddress = i2cAddress;
     
-    _bauds = 921600;
+    _bauds = 460800;
     timeout = 5000;
     
     _SDStatus = false;

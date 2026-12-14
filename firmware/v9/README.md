@@ -137,7 +137,7 @@ completa. Lee también los CSV antiguos (sin columnas de torque).
 | Comando | Acción |
 |---|---|
 | `P<ang>[,<pwm>]` | Control (PID o H∞ según `C`) a `ang` grados (−55 a 180) con PWM máximo `pwm`% (Ej: `P90,50`) |
-| `C[n]` | Controlador: `C` lista, `C0` PID, `C1` H∞ `skst`, `C2` H∞ `dido`, `C3` H∞ `retardo`, `C4` H∞ `rapido`, `C5` LQR, `C6` MRAC, `C7` MRAC con σ. Se puede cambiar con el lazo activo (`C6` ↔ `C7` conserva lo aprendido) |
+| `C[n]` | Controlador: `C` lista, `C0` PID, `C1` H∞ `skst`, `C2` H∞ `skst2`, `C3` H∞ `retardo`, `C4` H∞ `rapido`, `C5` LQR, `C6` MRAC, `C7` MRAC con σ. Se puede cambiar con el lazo activo (`C6` ↔ `C7` conserva lo aprendido) |
 | `M<wm>,<zm>` | MRAC: modelo de referencia (Ej: `M2.5,0.9`). Vuelve a los parámetros nominales |
 | `N<gx>,<gr>,<gth>` | MRAC: hiperparámetros Γ (Ej: `N10,10,50`). No borra lo aprendido |
 | `Y<sigma>` | MRAC: modificación σ que usa `C7` (Ej: `Y0.001`; por defecto 1e-3). No borra lo aprendido |
@@ -152,6 +152,24 @@ completa. Lee también los CSV antiguos (sin columnas de torque).
 | `H<pwm>` / `A<pwm>` | Manual horario / antihorario |
 | `S` / `E` | Stop suave (coast) / Paro de emergencia (freno) |
 | `Z` | Recalibrar ceros con el sistema en reposo |
+
+### Ensayo + simulación de la misma corrida (`ensayo_simulado.py`)
+
+`communicate.py` abre un puerto de comandos local (`127.0.0.1:8765`, `--puerto-cmd 0` lo apaga) para que otros
+scripts manden comandos mientras él tiene el puerto serie. Con `communicate.py` abierto, en otra terminal:
+
+```bash
+cd firmware/v9/python
+python ensayo_simulado.py --ctrl 2 --ref 70 --t 15                     # S, Z, C2, W, F70,15000, S
+python ensayo_simulado.py --ctrl 2 --perfil 50,30,70,40,80 --t-ref 10  # ... F50,30,70,40,80,10000
+python ensayo_simulado.py --csv ../telemetria/experimentos/<csv>       # solo simular y graficar un CSV ya grabado
+```
+
+Calibra el cero (pide dejar el péndulo colgando quieto; `--sin-z` lo salta), corre el ensayo, toma el CSV de
+experimento y simula la misma corrida (mismo ángulo inicial, misma referencia, mismo controlador, prefiltro y
+anti-windup del firmware) con el modelo no lineal: motor de `--lag` s, fricción `--fric`, `--mgl-real`, sin
+reversa. Grafica θ, τ pedido y la diferencia medido − simulado (PNG `<csv>_vs_sim.png`) y compara sobrepico y
+asentamiento de cada escalón. Simula `C0`–`C4`; con LQR/MRAC solo grafica los datos.
 
 Comandos locales de `communicate.py` (empiezan por `!`, los resuelve el PC):
 
@@ -308,6 +326,56 @@ python simular_hinf.py --juego skst --juego rapido --pasos 50:30 30:70 70:40 40:
 
 Primera prueba sugerida: `C4`, `W` (auto: 0.5 s de 2º orden), `P50,70`, luego `F50,30,70,40,80,120,90,50,10000`
 y comparar con `C1` y `C0` en la misma secuencia.
+
+## H∞ skst2 (C2)
+
+Misma estructura que `skst` (`Hinf_SKST.m`, `designMode = 'inputDist'`, 1 planta generalizada con `r` y `d_i`, sin
+resorte virtual), **solo cambian los números de los pesos**. Sale de `python/analisis/barrido_hinf_skst.py`, que
+reconstruye la planta generalizada de `hinf_skst_exportar.m` en python-control, barre los pesos y evalúa cada K
+ya reducido y discretizado como en el firmware. Reemplaza a `dido` en `C2`.
+
+```
+                 skst (C1)        skst2 (C2)
+wb1              1.2 rad/s        3.5 rad/s     W1 = (s/3 + wb1)/(s + 0.01 wb1): S chica hasta más arriba
+Wd               0.15 mgl         0.30 mgl      perturbación de torque a la entrada (= error de feedforward)
+W3: tauU         0.045 s          0.3 s         W3 = (tauU s + 0.16)/((tauU/r_inf) s + 1)
+W3: r_inf        2.5              1.2
+prefiltro        no               1/(0.5 s + 1) (W auto)
+```
+
+Por qué: `C1` tiene poca acción integral (Ki ≈ 0.0027 N·m/(rad·s), contra 0.0121 del PID) y poca rigidez
+estática (K(0) sin el modo lento = 0.0035 N·m/rad, contra 0.0121). Un error de mgl del 10 % lo hace caer ~9° y
+tarda ~20 s en corregirlo. Subir `Wd` y `wb1` refuerza el integrador pero se come la MF. En el barrido, `r0` y
+`r_inf` casi no cambian nada (W3 no estaba activa); **subir `tauU`** (incertidumbre de 100 % desde ~3 rad/s, para
+cubrir motor, fricción y zona muerta) hace que el H∞ ponga adelanto de fase en el cruce y **recupera la MF**, que
+se puede gastar en más `Wd`.
+
+- γ = 1.47 (no cumple los pesos con holgura; los márgenes reales están bien). MF 55.1° @ 5.2 rad/s con la planta de
+  diseño, 41° con 50 ms de motor (39° con 6 ms extra de ZOH + cómputo), MG 12.5 dB.
+- `K(s) = 0.0337 + 0.00745/(s + 0.035) + K_f(s)`, polos de K_f en −12.6 y −4.97. El polo de −6e8 de `hinfsyn` se
+  residualiza. Ki ≈ 0.0075 (2.7 × `C1`).
+- Barrido (`simular_hinf` con motor de 50 ms y fricción): error de mgl de −10 % en reposo a 50° → caída 4.7° y
+  corrección en 3.5 s (`C1`: 8.7° y ~20 s; PID: 2.7° y 3.5 s).
+- Perfil `50 30 70 40 80 120 90 50`, sin reversa, prefiltro auto, sobrepico máximo / asentamiento 2 % máximo:
+
+| mgl de la planta | `skst` (C1) | `skst2` (C2) | `rapido` (C4) | PID 27/27/7.5 (C0) |
+|---|---|---|---|---|
+| 0.0107 (nominal) | 45 % / 5.4 s | 7.2 % / 4.5 s | 2.4 % / >10 s | 0.3 % / 2.8 s |
+| 0.0086 (−20 %) | 90 % / >10 s | 31 % / >10 s | 21 % / >10 s | 3.9 % / 7.3 s |
+| 0.0128 (+20 %) | 122 % / >10 s | 28 % / 9.2 s | 3.9 % / >10 s | 0 % / 3.0 s |
+
+  Mucho mejor que `C1` en todo. Contra `rapido` es más rápido en nominal, pero con mgl ±20 % y sin reversa
+  `rapido` (prefiltro de 2º orden) sobrepasa menos. Ningún H∞ le gana al PID en este simulador.
+
+```bash
+cd firmware/v9/python/analisis
+uv run --no-project --python 3.12 --with control --with slycot --with matplotlib --with scipy python barrido_hinf_skst.py --wb 2.5 3.5 --wd 1 2 --tauu 0.045 0.3
+uv run --no-project --python 3.12 --with control --with slycot --with matplotlib --with scipy python barrido_hinf_skst.py --wb 3.5 --wd 2 --tauu 0.3 --rinf 1.2 --exportar hinf_skst2_K.json --tr 0.5
+uv run --no-project --python 3.12 --with control --with slycot --with scipy python hinf_coeficientes.py
+```
+
+Primera prueba sugerida: `C2`, `W` (auto: 0.5 s), `P50,70`, luego `F50,30,70,40,80,120,90,50,10000` y comparar
+con `C1`, `C4` y `C0`.
 
 ## Recalibración de mgl
 
@@ -527,7 +595,10 @@ Primera prueba sugerida: `C5`, `P50,70`, luego `F40,60,50,30,50,3000`. Compara c
   por gravedad; cerca de 180° no hay con qué frenar si se pasa. Con `true` vuelve el comportamiento de v6.
   `C` muestra si la reversa está permitida.
 
-## Controladores H∞ `dido` / `retardo` (C2 / C3)
+## Controladores H∞ `dido` / `retardo` (C3)
+
+> `dido` era `C2` hasta que lo reemplazó [`skst2`](#h-skst2-c2); se conserva en git y en este texto como
+> referencia (es la base de `retardo`). Las tablas de abajo son de cuando estaba cargado.
 
 ### Qué es
 
@@ -578,7 +649,7 @@ xf ← AF·xf + BF·e      resto de K, forma modal real
 | `C` | Juego | Planta de diseño | γ | MF en el diseño | MF con 50 ms de retardo del motor |
 |---|---|---|---|---|---|
 | `C1` | `skst` | `Hinf_SKST.m`, ver [H∞ SKST (C1)](#h-skst-c1) | 0.696 | 53.0° @ 3.2 rad/s | 43.9° |
-| `C2` | `dido` | `Hinf_dido.m` tal cual | 1.22 | 57.8° @ 7.6 rad/s | 38.4° |
+| `C2` | `skst2` | `skst` re-sintonizado, ver [H∞ skst2 (C2)](#h-skst2-c2) | 1.47 | 55.1° @ 5.2 rad/s | 41.0° |
 | `C3` | `retardo` | igual + `1/(0.05 s + 1)` del motor, `w_b = 2`, `w_bT = 15` | 1.29 | 56.9° | 56.9° @ 6.6 rad/s |
 | `C4` | `rapido` | `Hinf_SKST_rapido.m`, ver [H∞ rápido (C4)](#h-rápido-c4) | 1.30 | 52.7° @ 4.6 rad/s | 40.1° |
 

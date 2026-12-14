@@ -7,7 +7,10 @@ Escribe en mainSystem/plantController.h (entre los marcadores HINF GENERADO) los
                  resorte virtual). K se sintetiza en MATLAB (hinf_skst_exportar.m, necesita
                  Robust Control Toolbox) y se lee de hinf_skst_K.json. Sin prefiltro (1 GDL):
                  tauPrefiltro = 0, con W auto tampoco se filtra la referencia.
-  C2 'dido'    : Hinf_dido.m, sintetizado aqui con python-control (ver abajo).
+  C2 'skst2'   : estructura de skst con pesos re-sintonizados en barrido_hinf_skst.py (wb1 = 3.5,
+                 Wd x2, W3 con tauU = 0.3 s y r_inf = 1.2): ~2.7x mas accion integral con la misma
+                 MF con motor que C1. K de hinf_skst2_K.json (barrido_hinf_skst.py --exportar),
+                 prefiltro 1er orden de 0.5 s. Reemplaza a 'dido' (sigue en git).
   C3 'retardo' : dido + retardo de 50 ms del motor.
   C4 'rapido'  : Hinf_SKST_rapido.m (skst con wb1 = 2.5, W2 x0.6, A1 = 1e-4) + prefiltro
                  1/(tr s+1)^2. K de hinf_skst_rapido_K.json (hinf_skst_rapido_exportar.m);
@@ -72,9 +75,9 @@ AQUI = os.path.dirname(os.path.abspath(__file__))
 JUEGOS = [
     dict(nombre="skst", descripcion="Hinf_SKST.m: S/KS/T + perturbacion de entrada, sin resorte virtual",
          matlab="hinf_skst_K.json", k0=0.0, tau_motor=0.0, orden_prefiltro=1),
-    dict(nombre="dido", descripcion="Hinf_dido.m tal cual (sin retardo del motor)",
-         M=2, A=1e-3, w_b=3.0, MT=1.5, AT=1e-2, w_bT=20.0, KS_max=0.05, di_max=0.01,
-         k0=K0, tau_motor=0.0, tau_prefiltro=0.5, orden_prefiltro=1),
+    # 'matlab' = JSON con K(s); este lo escribe barrido_hinf_skst.py --exportar (python-control)
+    dict(nombre="skst2", descripcion="skst re-sintonizado (barrido_hinf_skst.py): wb1=3.5, Wd x2, W3 tauU=0.3 r_inf=1.2",
+         matlab="hinf_skst2_K.json", k0=0.0, tau_motor=0.0, orden_prefiltro=1),
     dict(nombre="retardo", descripcion="como dido + retardo de 50 ms del motor en la planta, w_b=2, w_bT=15",
          M=2, A=1e-3, w_b=2.0, MT=1.5, AT=1e-2, w_bT=15.0, KS_max=0.05, di_max=0.01,
          k0=K0, tau_motor=0.05, tau_prefiltro=0.5, orden_prefiltro=1),
@@ -231,7 +234,7 @@ def main():
 // COEFICIENTES H-INFINITO (antes en hinfCoeffs.h)
 // ===========================================================================
 // Controladores H-infinito discretizados por ZOH. Juego i -> comando C<i+1>:
-//   skst (Hinf_SKST.m, k0 = 0), dido (Hinf_dido.m), retardo (dido + motor de 50 ms),
+//   skst (Hinf_SKST.m, k0 = 0), skst2 (skst re-sintonizado, k0 = 0), retardo (Hinf_dido.m + motor de 50 ms),
 //   rapido (Hinf_SKST_rapido.m, k0 = 0, prefiltro de 2o orden).
 //
 //   e  = ref - theta                [rad]
