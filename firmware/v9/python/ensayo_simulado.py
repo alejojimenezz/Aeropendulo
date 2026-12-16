@@ -14,9 +14,10 @@ grafica medido vs simulado.
 Simulacion (igual que plantController.cpp):
     planta   J th'' + b th' + mgl_real sin th = tau_motor (+ friccion de Coulomb)
     motor    1er orden de --lag s, saturado en tau_max(pwm); sin reversa: tau >= 0
-    control  feedforward mgl_ff*sin(th) + PID (C0) o H-inf (C1..C4, coeficientes de plantController.h)
-             con el anti-windup y el prefiltro del firmware. LQR / MRAC no se simulan (solo se grafican
-             los datos).
+    control  feedforward mgl_ff*sin(th) + PID (C0), H-inf (C1..C4, coeficientes de plantController.h)
+             o LQR (C5), con el anti-windup y el prefiltro del firmware. El MRAC (C6, C7 sigma) se
+             simula con ensayo_mrac.simular_mrac (parametros por defecto de ese script, ruido de gyro
+             incluido); su "referencia filtrada" es el modelo de referencia, que no se dibuja.
 
 Uso (communicate.py ya abierto en otra terminal):
     python ensayo_simulado.py --ctrl 2 --ref 70 --t 15
@@ -52,6 +53,8 @@ V_ALIM = 5.3             # _plantVoltage
 TAU_GYRO = 1.35e-3
 AW = 2.5                 # limite del integrador: AW * torque maximo
 PID = (27.0, 27.0, 7.5)  # KP/KI/KD_INICIAL
+LQR = (0.01581, 0.005623)  # LQR_K1/K2_INICIAL [N m/rad, N m s/rad] (Q = diag(10, 1) del MRAC, R = 4e4)
+LQR_TAU_PREFILTRO = 0.5    # prefiltro automatico del LQR [s]
 REVERSA = False          # PERMITIR_REVERSA
 NOMBRES = {0: "PID", 1: "H-inf skst", 2: "H-inf skst2", 3: "H-inf retardo", 4: "H-inf rapido",
            5: "LQR", 6: "MRAC", 7: "MRAC sigma"}
@@ -149,6 +152,10 @@ def simular(t_dat, ref_dat, th0, ctrl, w, pwm, mgl_real, lag, fric, reversa, k_m
         tau_w, orden = (Kp / Ki if Ki > 0 else 0.0) if w is None else w, 1
         max_int = AW * tau_max / (J * Ki) if Ki > 0 else 0.0
         alpha = TS / (TAU_GYRO + TS)
+    elif ctrl == 5:
+        K1, K2 = LQR
+        tau_w, orden = (LQR_TAU_PREFILTRO if w is None else w), 1
+        alpha = TS / (TAU_GYRO + TS)
     else:
         c = sh.leer_coeficientes()[ctrl - 1]
         tau_w, orden = (c["tau_pref"] if w is None else w), c["orden_pref"]
@@ -179,6 +186,9 @@ def simular(t_dat, ref_dat, th0, ctrl, w, pwm, mgl_real, lag, fric, reversa, k_m
                     integ += e * TS
                 integ = np.clip(integ, -max_int, max_int)
             tau = J * (Kp * e + Ki * integ - Kd * gz) + ff
+        elif ctrl == 5:                                   # LQRcontroller()
+            gz = alpha * wv + (1 - alpha) * gz
+            tau = K1 * e - K2 * gz + ff
         else:
             uK = c["D"] * e + c["cS"] * xs + c["CF"] @ xf
             tau = c["k0"] * e + uK + ff
@@ -187,7 +197,7 @@ def simular(t_dat, ref_dat, th0, ctrl, w, pwm, mgl_real, lag, fric, reversa, k_m
         tau_lim = 0.0 if sat_inf else tau
         sat = 1 if tau_lim > tau_max else (-1 if (tau_lim < -tau_max or sat_inf) else 0)
         tau_lim = float(np.clip(tau_lim, -tau_max, tau_max))
-        if ctrl != 0:                                     # estados del H-inf despues de la salida
+        if 1 <= ctrl <= 4:                                # estados del H-inf despues de la salida
             if sat * e * signo_modo <= 0:
                 xs = c["aS"] * xs + c["bS"] * e
             xs = float(np.clip(xs, -lim_xs, lim_xs))
@@ -205,7 +215,19 @@ def simular(t_dat, ref_dat, th0, ctrl, w, pwm, mgl_real, lag, fric, reversa, k_m
                     acc -= fric * np.sign(wv if abs(wv) > 1e-3 else acc) / J
             wv += acc * dt
             th += wv * dt
-    return t, th_o, rf_o, tau_o, tau_max
+    return t, th_o, (rf_o if tau_w > 0 else None), tau_o, tau_max   # sin prefiltro: ref. filtrada = ref.
+
+
+def simular_mrac(t_dat, ref_dat, th0, ctrl, pwm, mgl_real, lag, fric, reversa, k_motor=1.0):
+    """C6/C7 con ensayo_mrac.simular_mrac (misma interfaz de salida que simular; sin ref. filtrada)."""
+    from types import SimpleNamespace
+    import ensayo_mrac as em                              # importa este modulo: import diferido
+    a = SimpleNamespace(wm=em.WM, zm=em.ZM, gamma_x=em.GAMMA_X, gamma_r=em.GAMMA_R,
+                        gamma_th=em.GAMMA_TH, sigma=em.SIGMA, ruido_gyro=0.03, pwm=pwm,
+                        mgl_real=mgl_real, lag=lag, fric=fric, reversa=reversa, k_motor=k_motor)
+    d = em.simular_mrac(t_dat, ref_dat, th0, ctrl, a)
+    tau_max = K_TORQUE * (pwm / 100 * V_ALIM - V_DZ)
+    return d["t"].to_numpy(), d["theta"].to_numpy(), None, d["tau"].to_numpy(), tau_max
 
 
 def metricas_escalones(t, th, ref):
@@ -231,21 +253,96 @@ def metricas_escalones(t, th, ref):
     return out
 
 
+# Estilo del PDF para el informe: serif tipo LaTeX, trazos finos, ancho de una columna de texto
+ESTILO_PDF = {
+    "font.family": "serif",
+    "font.serif": ["STIX Two Text", "STIXGeneral", "DejaVu Serif"],
+    "mathtext.fontset": "stix",
+    "font.size": 8.5,
+    "axes.labelsize": 8.5,
+    "legend.fontsize": 7.5,
+    "xtick.labelsize": 7.5,
+    "ytick.labelsize": 7.5,
+    "axes.linewidth": 0.5,
+    "xtick.major.width": 0.5,
+    "ytick.major.width": 0.5,
+    "xtick.major.size": 2.5,
+    "ytick.major.size": 2.5,
+    "xtick.direction": "in",
+    "ytick.direction": "in",
+    "lines.solid_capstyle": "round",
+    "pdf.fonttype": 42,                                   # fuentes TrueType embebidas (texto seleccionable)
+    "savefig.bbox": "tight",
+    "savefig.pad_inches": 0.02,
+}
+
+
+def ejes_pdf(a, leyenda=True, **kw):
+    """Rejilla tenue, sin bordes arriba/derecha y leyenda sin marco (para las figuras del informe)."""
+    a.grid(True, color="0.88", lw=0.35)
+    a.set_axisbelow(True)
+    a.spines[["top", "right"]].set_visible(False)
+    if not leyenda:
+        return
+    opciones = dict(frameon=False, ncol=4, loc="best", handlelength=1.8, columnspacing=1.2, borderaxespad=0.2)
+    leg = a.legend(**{**opciones, **kw})
+    for h in leg.legend_handles:                          # muestras de la leyenda legibles aunque el trazo sea fino
+        h.set_linewidth(max(h.get_linewidth(), 0.9))
+
+
+def graficar_pdf(ruta_pdf, t_dat, th_dat, ref_dat, tau_dat, sim):
+    """Angulo y torque de la figura de pantalla (sin el panel del error), sin titulos ni anotaciones: solo ejes y leyendas."""
+    with plt.rc_context(ESTILO_PDF):
+        fig, ax = plt.subplots(2, 1, figsize=(6.3, 3.8), sharex=True,
+                               gridspec_kw=dict(height_ratios=[3, 2], hspace=0.12))
+        ax[0].plot(t_dat, ref_dat, color="0.45", lw=0.7, ls="--", label="Referencia")
+        if sim:
+            t, th, rf, tau, tau_max = sim
+            if rf is not None:
+                ax[0].plot(t, rf, color="0.45", lw=0.6, ls=":", label="Referencia filtrada")
+        ax[0].plot(t_dat, th_dat, color="#1f5fa8", lw=0.9, label="Medido")
+        if sim:
+            ax[0].plot(t, th, color="#d9541e", lw=0.9, label="Simulado")
+        ax[0].set_ylabel(r"$\theta$ [°]")
+
+        if tau_dat is not None:
+            ax[1].plot(t_dat, tau_dat * 1e3, color="#1f5fa8", lw=0.6, label="Medido")
+        if sim:
+            ax[1].plot(t, tau * 1e3, color="#d9541e", lw=0.6, label="Simulado")
+            ax[1].axhline(tau_max * 1e3, color="0.3", lw=0.5, ls="--", label=r"$\tau_{\max}$")
+            ax[1].axhline(0, color="0.3", lw=0.4)
+        ax[1].set_ylabel(r"$\tau$ [mN·m]")
+
+        ax[-1].set_xlabel("Tiempo [s]")
+        ax[-1].set_xlim(t_dat[0], t_dat[-1])
+        for a in ax:
+            ejes_pdf(a)
+        fig.align_ylabels(ax)
+        fig.savefig(ruta_pdf)
+        plt.close(fig)
+
+
 def graficar(ruta, args):
     d = pd.read_csv(ruta)
     d = d[np.isfinite(d["Referencia"])].reset_index(drop=True)
     if len(d) < 10:
         sys.exit(f"{ruta}: el CSV tiene muy pocas muestras con referencia.")
     t_dat = d["Tiempo_s"].to_numpy() - d["Tiempo_s"].iloc[0]
-    th_dat = d["Angulo_Grados"].to_numpy()
+    th_dat = d["Angulo_Grados"].to_numpy(float)
+    th_dat = np.where(th_dat >= 270.0, th_dat - 360.0, th_dat)   # anguloContinuo(): rango -90° .. 270°
     ref_dat = d["Referencia"].to_numpy()
     ctrl = args.ctrl if args.ctrl is not None else int(d["Controlador"].dropna().iloc[0])
     nombre = NOMBRES.get(ctrl, f"C{ctrl}")
 
     sim = None
-    if ctrl <= 4:
+    if ctrl <= 5:
         sim = simular(t_dat, ref_dat, th_dat[0], ctrl, args.w, args.pwm, args.mgl_real, args.lag,
                       args.fric, args.reversa, args.k_motor)
+    elif ctrl in (6, 7):
+        if args.w:
+            print(f"Aviso: el MRAC se simula sin prefiltro (W auto = 0); se ignora --w {args.w:g}.")
+        sim = simular_mrac(t_dat, ref_dat, th_dat[0], ctrl, args.pwm, args.mgl_real, args.lag,
+                           args.fric, args.reversa, args.k_motor)
     else:
         print(f"C{ctrl} ({nombre}) no se simula: solo se grafican los datos.")
 
@@ -255,7 +352,8 @@ def graficar(ruta, args):
     ax[0].plot(t_dat, th_dat, color="#257de0", lw=1.4, label="medido")
     if sim:
         t, th, rf, tau, tau_max = sim
-        ax[0].plot(t, rf, color="#8a8a8a", lw=0.9, ls=":", label="ref. filtrada (sim)")
+        if rf is not None:
+            ax[0].plot(t, rf, color="#8a8a8a", lw=0.9, ls=":", label="ref. filtrada (sim)")
         ax[0].plot(t, th, color="#f47230", lw=1.4, label="simulado")
     ax[0].set_ylabel("θ [°]")
     ax[0].legend(frameon=False, fontsize=8, ncol=4, loc="best")
@@ -298,6 +396,9 @@ def graficar(ruta, args):
     png = os.path.splitext(ruta)[0] + "_vs_sim.png"
     fig.savefig(png, dpi=130)
     print(f"  Grafica: {png}")
+    pdf = os.path.splitext(ruta)[0] + "_vs_sim.pdf"
+    graficar_pdf(pdf, t_dat, th_dat, ref_dat, d["Tau_cmd"].to_numpy() if "Tau_cmd" in d else None, sim)
+    print(f"  PDF (informe): {pdf}")
     if not args.no_mostrar:
         plt.show()
 
@@ -321,7 +422,7 @@ def main():
     ap.add_argument("--k-motor", type=float, default=1.0,
                     help="torque real / torque del modelo del firmware (_kTorque) en la simulacion")
     ap.add_argument("--reversa", action="store_true", default=REVERSA, help="simular con reversa permitida")
-    ap.add_argument("--no-mostrar", action="store_true", help="solo guardar el PNG")
+    ap.add_argument("--no-mostrar", action="store_true", help="solo guardar el PNG y el PDF")
     args = ap.parse_args()
 
     if args.csv:

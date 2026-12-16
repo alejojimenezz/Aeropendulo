@@ -75,6 +75,11 @@ COLUMNA = {"kx1": "MRAC_kx1", "kx2": "MRAC_kx2", "kr": "MRAC_kr", "mgl": "MRAC_m
 ETIQUETA = {"kx1": "kx1 [1/s²]", "kx2": "kx2 [1/s]", "kr": "kr [1/s²]",
             "mgl": "mgl estimado\nmgl_ff + J·th [mN·m]"}
 ESCALA = {"kx1": 1.0, "kx2": 1.0, "kr": 1.0, "mgl": 1e3}
+# PDF para el informe
+COLOR_PDF = {6: "#d9541e", 7: "#1f5fa8"}
+NOMBRE_PDF = {6: "MRAC", 7: r"MRAC-$\sigma$"}
+ETIQUETA_PDF = {"kx1": r"$k_{x1}$ [s$^{-2}$]", "kx2": r"$k_{x2}$ [s$^{-1}$]", "kr": r"$k_r$ [s$^{-2}$]",
+                "mgl": r"$\widehat{mgl}$ [mN·m]"}
 
 
 def nominales(a):
@@ -275,8 +280,67 @@ def graficar(corridas, a, n_rep, t_rep, titulo, png):
     fig.tight_layout()
     fig.savefig(png, dpi=130)
     print(f"\nGrafica: {png}")
+    graficar_pdf(corridas, a, n_rep, t_rep, os.path.splitext(png)[0] + ".pdf")
     if not a.no_mostrar:
         plt.show()
+
+
+def graficar_pdf(corridas, a, n_rep, t_rep, ruta_pdf):
+    """La misma figura, compacta para el informe (menos de media pagina con el ancho del texto):
+    theta a todo el ancho y los cuatro parametros en una cuadricula 2x2 debajo, una sola leyenda
+    arriba, sin titulos ni anotaciones. Estilo ensayo_simulado.ESTILO_PDF; medido: linea llena,
+    simulado: rayas."""
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import MaxNLocator
+    nom, ide = nominales(a), ideales(a)
+    with plt.rc_context({**es.ESTILO_PDF, "font.size": 7.5, "axes.labelsize": 7.5,
+                         "xtick.labelsize": 6.5, "ytick.labelsize": 6.5, "legend.fontsize": 7}):
+        fig = plt.figure(figsize=(6.3, 4.2))
+        g = fig.add_gridspec(3, 2, height_ratios=[1.45, 1, 1], hspace=0.16, wspace=0.24)
+        ax_th = fig.add_subplot(g[0, :])
+        ax_p = [fig.add_subplot(g[1 + k // 2, k % 2], sharex=ax_th) for k in range(len(PARAMS))]
+        ax = [ax_th] + ax_p
+
+        d0 = corridas[0][2]
+        ax_th.step(d0["t"], d0["ref"], where="post", color="0.45", lw=0.6, ls="--")
+        for ctrl, tipo, d in corridas:
+            ls = "-" if tipo == "medido" else (0, (3.5, 1.5))
+            lw = 0.75 if tipo == "medido" else 0.65
+            ax_th.plot(d["t"], d["theta"], color=COLOR_PDF[ctrl], ls=ls, lw=lw)
+            for axp, p in zip(ax_p, PARAMS):
+                axp.plot(d["t"], d[p] * ESCALA[p], color=COLOR_PDF[ctrl], ls=ls, lw=lw)
+        for axp, p in zip(ax_p, PARAMS):
+            axp.axhline(nom[p] * ESCALA[p], color="0.55", lw=0.55, ls=":")
+            axp.axhline(ide[p] * ESCALA[p], color="0.2", lw=0.55, ls="-.")
+            axp.set_ylabel(ETIQUETA_PDF[p])
+            axp.yaxis.set_major_locator(MaxNLocator(3))
+        ax_th.set_ylabel(r"$\theta$ [°]")
+        ax_th.yaxis.set_major_locator(MaxNLocator(4))
+        ax_th.set_xlim(float(d0["t"].iloc[0]), max(float(d["t"].iloc[-1]) for _, _, d in corridas))
+        for axx in ax[:-2]:
+            axx.tick_params(labelbottom=False)
+        for axx in ax[-2:]:
+            axx.set_xlabel("Tiempo [s]")
+        for axx in ax:
+            for j in range(1, n_rep):                     # fin de cada repeticion del perfil
+                axx.axvline(j * t_rep, color="0.75", lw=0.4)
+            es.ejes_pdf(axx, leyenda=False)
+        fig.align_ylabels([ax_p[0], ax_p[2]])
+        fig.align_ylabels([ax_p[1], ax_p[3]])
+
+        # Una sola leyenda para toda la figura, encima del panel de theta
+        # (se llena por columnas: Referencia/Nominal, luego medido/simulado de cada controlador, Ideal)
+        h = [Line2D([], [], color="0.45", lw=0.9, ls="--", label="Referencia"),
+             Line2D([], [], color="0.55", lw=0.9, ls=":", label="Nominal")]
+        for ctrl, tipo, _ in corridas:
+            h.append(Line2D([], [], color=COLOR_PDF[ctrl], lw=1.0, ls="-" if tipo == "medido" else (0, (3.5, 1.5)),
+                            label=f"{NOMBRE_PDF[ctrl]} {tipo}"))
+        h.append(Line2D([], [], color="0.2", lw=0.9, ls="-.", label="Ideal"))
+        ax_th.legend(handles=h, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=4 if len(h) > 6 else len(h),
+                     frameon=False, handlelength=2.2, columnspacing=1.4, borderaxespad=0.15)
+        fig.savefig(ruta_pdf)
+        plt.close(fig)
+    print(f"PDF (informe): {ruta_pdf}")
 
 
 # ----------------------------------------------------------------------------------------
@@ -311,7 +375,7 @@ def main():
     ap.add_argument("--gamma-r", type=float, default=GAMMA_R)
     ap.add_argument("--gamma-th", type=float, default=GAMMA_TH)
     ap.add_argument("--sigma", type=float, default=SIGMA)
-    ap.add_argument("--no-mostrar", action="store_true", help="solo guardar el PNG")
+    ap.add_argument("--no-mostrar", action="store_true", help="solo guardar el PNG y el PDF")
     a = ap.parse_args()
 
     base = [float(x) for x in a.perfil.split(",")]

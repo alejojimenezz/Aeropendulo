@@ -20,6 +20,9 @@ Salida (en <carpeta>/analisis/):
     metricas.png     barras por controlador
     pasos.png        sobrepico y tiempo de establecimiento por escalon (mapa de calor)
     mrac.png         parametros adaptativos (si hay pruebas con C6 / C7)
+    informe_*.pdf    las mismas figuras para el informe (ancho del texto, sin titulos, solo ejes y
+                     leyendas, estilo de ensayo_simulado.ESTILO_PDF): respuesta (angulo y PWM),
+                     metricas, pasos y mrac
 
 Uso:
     python analizar_pruebas.py                  -> la carpeta pruebas_* mas reciente
@@ -31,13 +34,18 @@ import argparse
 import glob
 import os
 import re
+import sys
 import warnings
 
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.ticker import MaxNLocator
 
 DIR_SCRIPT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(DIR_SCRIPT))
+import ensayo_simulado as es   # noqa: E402  (ESTILO_PDF y ejes_pdf: mismo estilo que las otras figuras del informe)
 DIR_EXPERIMENTOS = os.path.normpath(os.path.join(DIR_SCRIPT, "..", "..", "telemetria", "experimentos"))
 
 # Firmware v9 (plantController.cpp): torque a 100 % PWM
@@ -92,6 +100,8 @@ def cargar(ruta):
     else:
         n = -1
     d = d[d["Referencia"].notna()].reset_index(drop=True)
+    ang = d["Angulo_Grados"].to_numpy(float)
+    d["Angulo_Grados"] = np.where(ang >= 270.0, ang - 360.0, ang)   # anguloContinuo(): -90° .. 270°
     d["e"] = d["Angulo_Grados"] - d["Referencia"]
     return n, d
 
@@ -266,6 +276,139 @@ def fig_mrac(pruebas):
 
 
 # ---------------------------------------------------------------------------
+# Figuras para el informe (PDF)
+# ---------------------------------------------------------------------------
+ESTILO_INFORME = {**es.ESTILO_PDF, "font.size": 7.5, "axes.labelsize": 7.5, "xtick.labelsize": 6.5,
+                  "ytick.labelsize": 6.5, "legend.fontsize": 7}
+NOMBRES_PDF = {0: "PID", 1: r"$H_\infty$ skst", 2: r"$H_\infty$ dido", 3: r"$H_\infty$ retardo",
+               4: r"$H_\infty$ rápido", 5: "LQR", 6: "MRAC", 7: r"MRAC-$\sigma$"}
+
+
+def etiqueta_pdf(p):
+    return NOMBRES_PDF.get(p["n"], f"C{p['n']}") + (f" ({p['rep']})" if p["rep"] > 1 else "")
+
+
+def leyenda_arriba(ax, pruebas, ref=True, ncol=None):
+    """Una sola leyenda encima del eje, fuera de los datos."""
+    h = [Line2D([], [], color="0.3", lw=0.9, ls="--", label="Referencia")] if ref else []
+    h += [Line2D([], [], color=p["color"], lw=1.0, ls=p["ls"], label=etiqueta_pdf(p)) for p in pruebas]
+    ax.legend(handles=h, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=ncol or min(len(h), 7),
+              frameon=False, handlelength=2.0, columnspacing=1.3, borderaxespad=0.15)
+
+
+def pdf_respuesta(pruebas, ruta):
+    with plt.rc_context(ESTILO_INFORME):
+        fig, axs = plt.subplots(2, 1, sharex=True, figsize=(6.3, 3.4),
+                                gridspec_kw=dict(height_ratios=[2.2, 1], hspace=0.1))
+        ref = max(pruebas, key=lambda p: len(p["d"]))["d"]
+        axs[0].plot(ref["Tiempo_s"], ref["Referencia"], color="0.3", ls="--", lw=0.6)
+        for p in pruebas:
+            d, kw = p["d"], dict(color=p["color"], lw=0.7, ls=p["ls"])
+            axs[0].plot(d["Tiempo_s"], d["Angulo_Grados"], **kw)
+            axs[1].plot(d["Tiempo_s"], d["PWM_Porcentaje"], **kw)
+        axs[0].set_ylabel(r"$\theta$ [°]")
+        axs[1].set_ylabel("PWM [%]")
+        axs[1].set_xlabel("Tiempo [s]")
+        axs[1].set_xlim(0, ref["Tiempo_s"].iloc[-1])
+        axs[1].yaxis.set_major_locator(MaxNLocator(3))
+        for ax in axs:
+            es.ejes_pdf(ax, leyenda=False)
+        leyenda_arriba(axs[0], pruebas)
+        fig.align_ylabels(axs)
+        fig.savefig(ruta)
+        plt.close(fig)
+
+
+def pdf_metricas(pruebas, res, ruta):
+    metricas = [("rms_e", "RMS del error [°]"), ("iae", "IAE [°·s]"),
+                ("sobrepico_medio", "Sobrepico medio [%]"), ("t_establec_medio", "Establecimiento medio [s]"),
+                ("e_ss_medio_abs", "|Error estacionario| [°]"), ("saturacion_pct", "Tiempo saturado [%]")]
+    with plt.rc_context(ESTILO_INFORME):
+        fig, axs = plt.subplots(2, 3, sharey=True, figsize=(6.3, 0.22 * len(pruebas) * 2 + 1.1),
+                                gridspec_kw=dict(hspace=0.48, wspace=0.12))
+        y = np.arange(len(pruebas))
+        for ax, (col, nombre) in zip(axs.flat, metricas):
+            v = res[col].to_numpy(float)
+            ax.barh(y, np.nan_to_num(v), height=0.62, color=[p["color"] for p in pruebas], lw=0)
+            for yi, vi in zip(y, v):
+                txt = "—" if not np.isfinite(vi) else f"{vi:.2f}" if abs(vi) < 10 else f"{vi:.1f}"
+                ax.text(np.nan_to_num(vi), yi, f" {txt}", va="center", fontsize=6)
+            ax.set_xlabel(nombre)
+            ax.margins(x=0.3)
+            ax.xaxis.set_major_locator(MaxNLocator(3))
+            es.ejes_pdf(ax, leyenda=False)
+            ax.grid(axis="y", visible=False)
+            ax.tick_params(axis="y", length=0)
+        axs[0, 0].set_yticks(y, [etiqueta_pdf(p) for p in pruebas])
+        axs[0, 0].invert_yaxis()
+        fig.savefig(ruta)
+        plt.close(fig)
+
+
+def pdf_pasos(pruebas, ruta):
+    with plt.rc_context(ESTILO_INFORME):
+        fig, axs = plt.subplots(1, 2, sharey=True, figsize=(6.3, 0.24 * len(pruebas) + 1.25),
+                                gridspec_kw=dict(wspace=0.08))
+        pasos0 = max(pruebas, key=lambda p: len(p["pasos"]))["pasos"]
+        refs = pasos0["ref"].to_numpy()
+        nombres = [("0" if j == 0 else f"{refs[j - 1]:.0f}") + f"→{refs[j]:.0f}" for j in range(len(refs))]
+        for ax, (col, nombre, fmt) in zip(axs, [("sobrepico", "Sobrepico [%]", "{:.0f}"),
+                                                ("t_establec", "Tiempo de establecimiento [s]", "{:.1f}")]):
+            M = [p["pasos"][col].to_numpy(float) for p in pruebas]
+            Z = np.full((len(pruebas), max(len(m) for m in M)), np.nan)
+            for i, m in enumerate(M):
+                Z[i, :len(m)] = m
+            cmap = plt.get_cmap("Blues").copy()
+            cmap.set_bad("0.92")                          # sin dato / no se establece: gris claro
+            ax.imshow(np.ma.masked_invalid(Z), aspect="auto", cmap=cmap, vmin=0, vmax=np.nanmax(Z) * 1.15,
+                      interpolation="nearest")
+            for i in range(Z.shape[0]):
+                for j in range(Z.shape[1]):
+                    v = Z[i, j]
+                    txt = "—" if (not np.isfinite(v) and col == "t_establec" and j < len(M[i])) else \
+                          ("" if not np.isfinite(v) else fmt.format(v))
+                    claro = np.isfinite(v) and v > 0.55 * np.nanmax(Z)
+                    ax.text(j, i, txt, ha="center", va="center", fontsize=6, color="white" if claro else "0.1")
+            ax.set_xticks(range(Z.shape[1]), nombres[:Z.shape[1]], rotation=45, ha="right",
+                          rotation_mode="anchor")
+            ax.set_xlabel(f"{nombre}, escalón [°]")
+            ax.tick_params(length=0)
+            for sp in ax.spines.values():
+                sp.set_visible(False)
+        axs[0].set_yticks(range(len(pruebas)), [etiqueta_pdf(p) for p in pruebas])
+        fig.savefig(ruta)
+        plt.close(fig)
+
+
+def pdf_mrac(pruebas, ruta):
+    mr = [p for p in pruebas if "MRAC_kx2" in p["d"] and p["d"]["MRAC_kx2"].notna().any()]
+    if not mr:
+        return False
+    cols = [("MRAC_kx1", r"$k_{x1}$ [s$^{-2}$]", 1), ("MRAC_kx2", r"$k_{x2}$ [s$^{-1}$]", 1),
+            ("MRAC_kr", r"$k_r$ [s$^{-2}$]", 1), ("MRAC_mgl", r"$\widehat{mgl}$ [mN·m]", 1e3)]
+    with plt.rc_context(ESTILO_INFORME):
+        fig, axs = plt.subplots(2, 2, sharex=True, figsize=(6.3, 2.9),
+                                gridspec_kw=dict(hspace=0.14, wspace=0.26))
+        for ax, (c, nombre, esc) in zip(axs.flat, cols):
+            for p in mr:
+                ax.plot(p["d"]["Tiempo_s"], p["d"][c] * esc, color=p["color"], ls=p["ls"], lw=0.7)
+            ax.set_ylabel(nombre)
+            ax.yaxis.set_major_locator(MaxNLocator(4))
+            es.ejes_pdf(ax, leyenda=False)
+        for ax in axs[1]:
+            ax.set_xlabel("Tiempo [s]")
+        axs[0, 0].set_xlim(0, max(p["d"]["Tiempo_s"].iloc[-1] for p in mr))
+        fig.align_ylabels(axs[:, 0])
+        fig.align_ylabels(axs[:, 1])
+        h = [Line2D([], [], color=p["color"], lw=1.0, ls=p["ls"], label=etiqueta_pdf(p)) for p in mr]
+        fig.legend(handles=h, loc="lower center", bbox_to_anchor=(0.5, 0.86), ncol=len(h), frameon=False,
+                   handlelength=2.0, columnspacing=1.3)
+        fig.savefig(ruta)
+        plt.close(fig)
+    return True
+
+
+# ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description="Compara los controladores de una bateria !PRUEBAS")
     ap.add_argument("entradas", nargs="*", help="Carpeta pruebas_<fecha> o CSV sueltos (por defecto la mas reciente)")
@@ -296,6 +439,7 @@ def main():
         vistos[p["n"]] = k + 1
         p["color"] = COLORES.get(p["n"], "#8a8a8a")
         p["ls"] = trazos[k % len(trazos)]
+        p["rep"] = k + 1
         p["etiqueta"] = f"C{p['n']} {NOMBRES.get(p['n'], '?')}" + (f" ({k + 1})" if k else "")
 
     res = pd.DataFrame([dict(resumen(p["n"], p["d"], p["pasos"]), prueba=p["etiqueta"],
@@ -319,6 +463,14 @@ def main():
             fig.savefig(os.path.join(salida, f"{nombre}.png"), dpi=130)
     print(f"Guardado en {salida}: resumen.csv, pasos.csv y " +
           ", ".join(f"{k}.png" for k, f in figuras.items() if f is not None))
+
+    pdfs = ["informe_respuesta.pdf", "informe_metricas.pdf", "informe_pasos.pdf"]
+    pdf_respuesta(pruebas, os.path.join(salida, pdfs[0]))
+    pdf_metricas(pruebas, res, os.path.join(salida, pdfs[1]))
+    pdf_pasos(pruebas, os.path.join(salida, pdfs[2]))
+    if pdf_mrac(pruebas, os.path.join(salida, "informe_mrac.pdf")):
+        pdfs.append("informe_mrac.pdf")
+    print("PDF (informe): " + ", ".join(pdfs))
     if not args.sin_ventana:
         plt.show()
 

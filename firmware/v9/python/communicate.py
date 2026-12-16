@@ -13,7 +13,8 @@ Guarda:
 Comandos locales (empiezan por '!', los resuelve el PC):
     !PRUEBAS [a1,..,an,t_ms] -> bateria de pruebas de controladores: eliges el controlador, calibras
                             el cero (Z) y corre la secuencia F (por defecto 50,30,70,40,80,120,90,50
-                            con 10 s cada una). Al terminar cada prueba su CSV queda cerrado en
+                            con 10 s cada una), siempre SIN prefiltro (W0) para comparar los
+                            controladores en igualdad; al terminar deja el prefiltro en automatico (W). Al terminar cada prueba su CSV queda cerrado en
                             telemetria/experimentos/pruebas_<fecha>/ y pregunta por el siguiente.
                             Despues:  python analisis/analizar_pruebas.py
     !T2V [paso,t_s,max]  -> ensayo de la curva Torque2Voltage: rampa de escalones de PWM (por
@@ -123,7 +124,7 @@ MENU = """
  N<gx>,<gr>,<gth> -> MRAC: hiperparametros gamma (Ej: N10,10,50)
  Y<sigma>       -> MRAC: modificacion sigma de C7 (Ej: Y0.001). C6 <-> C7 conserva lo aprendido
  X              -> MRAC: olvidar lo aprendido (parametros nominales)
- L<k1>,<k2>     -> Ganancias del LQR en N m/rad y N m s/rad (Ej: L0.02865,0.005017)
+ L<k1>,<k2>     -> Ganancias del LQR en N m/rad y N m s/rad (Ej: L0.01581,0.005623)
  K kp,ki,kd     -> Cambiar ganancias PID      (Ej: K60,45,40)
  G              -> Ver controlador, ganancias y prefiltro actuales
  W[tau]         -> Prefiltro de referencia: W auto (PID: Kp/Ki, skst: sin, rapido: 0.5 s 2o orden, otros: 0.5 s), W0 apagado, W1.5 manual
@@ -137,7 +138,8 @@ MENU = """
  Z              -> Calibrar ceros de sensores
 ------------------------------------------------
  !PRUEBAS [a1,..,an,t_ms] -> Bateria de pruebas: eliges controlador, calibras el cero y corre
-                   la secuencia (por defecto 50,30,70,40,80,120,90,50 x 10 s). S/E/q aborta la prueba.
+                   la secuencia (por defecto 50,30,70,40,80,120,90,50 x 10 s) sin prefiltro (W0).
+                   S/E/q aborta la prueba.
                    Luego: analisis/analizar_pruebas.py
  !T2V [p,t,max] -> Ensayo Torque2Voltage: escalones de p% cada t s hasta max%
                    (por defecto 5,15,55). Luego: analisis/actualizar_torque2voltage.py
@@ -276,7 +278,7 @@ class SesionPruebas(threading.Thread):
     pasa las respuestas mientras pregunta, y S / E / q abortan la prueba en curso.
 
     Por cada prueba:  elegir controlador -> S -> calibrar el cero (Z, con el pendulo colgando quieto)
-    -> C<n> -> secuencia F. El firmware pone estado = 5 durante la secuencia y vuelve a 0 al terminar,
+    -> C<n> -> W0 (sin prefiltro: todos reciben el mismo escalon crudo) -> secuencia F. El firmware pone estado = 5 durante la secuencia y vuelve a 0 al terminar,
     asi que GrabadorExperimentos cierra el CSV solo; luego se manda S (el controlador seguia
     sosteniendo el ultimo angulo) y se pregunta por el siguiente controlador."""
 
@@ -339,13 +341,15 @@ class SesionPruebas(threading.Thread):
         nombre, etiqueta = CONTROLADORES[n]
         enviar(self.esp32, f"C{n}")
         time.sleep(0.3)
+        enviar(self.esp32, "W0")                   # sin prefiltro: comparacion justa entre controladores
+        time.sleep(0.3)
         self.exp.preparar(f"prueba_C{n}_{etiqueta}", ESTADO_SECUENCIA, self.directorio)
         self.exp.fin.clear()
         self.abortada = False
         anterior = self.exp.ultimo[0]
         seq = ",".join(f"{a:g}" for a in self.angulos)
         enviar(self.esp32, f"F{seq},{self.t_ms}")
-        self.decir(f"Corriendo C{n} ({nombre}): {self.duracion:.0f} s. S, E o q la abortan.")
+        self.decir(f"Corriendo C{n} ({nombre}) sin prefiltro: {self.duracion:.0f} s. S, E o q la abortan.")
 
         t0 = time.time()
         while not self.exp.fin.wait(0.5):
@@ -392,6 +396,8 @@ class SesionPruebas(threading.Thread):
             self.decir(f"Error de puerto: {e}")
         try:
             enviar(self.esp32, "S", eco=False)
+            time.sleep(0.2)
+            enviar(self.esp32, "W", eco=False)      # devuelve el prefiltro a automatico
         except serial.SerialException:
             pass
         self.decir("Fin de la bateria. Pruebas guardadas:")

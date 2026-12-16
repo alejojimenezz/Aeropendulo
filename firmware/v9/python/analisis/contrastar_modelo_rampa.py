@@ -471,6 +471,29 @@ def graficar_simple(t, ang, e, m, th, rms):
     return fig
 
 
+def graficar_informe(t, ang, modelos, sims, ruta):
+    """PDF para el informe (estilo de ensayo_simulado.ESTILO_PDF, sin titulos ni anotaciones): angulo medido vs
+    el modelo ajustado con b efectivo (τm = 0: toda la dinamica que falta la absorbe la friccion viscosa),
+    con el valor de b en la leyenda."""
+    sys.path.insert(0, os.path.dirname(DIR_SCRIPT))
+    import ensayo_simulado as es
+    from matplotlib.ticker import MaxNLocator
+    m, th = next((m, th) for m, th in zip(modelos, sims) if m["clave"] == "sin_tau_m")
+    with plt.rc_context({**es.ESTILO_PDF, "font.size": 7.5, "axes.labelsize": 7.5, "xtick.labelsize": 6.5,
+                         "ytick.labelsize": 6.5, "legend.fontsize": 7}):
+        fig, ax = plt.subplots(figsize=(6.3, 2.5))
+        ax.plot(t, ang, color="0.1", lw=0.9, label="Medido")
+        ax.plot(t, th, color="#d9541e", lw=0.8,
+                label=rf"Ajustado, $b_{{\mathrm{{ef}}}} = {m['b'] * 1e3:.2f}$ mN·m·s/rad")
+        ax.set_xlim(t[0], t[-1])
+        ax.set_xlabel("Tiempo [s]")
+        ax.set_ylabel(r"$\theta$ [°]")
+        ax.yaxis.set_major_locator(MaxNLocator(4))
+        es.ejes_pdf(ax, loc="upper right", ncol=1)
+        fig.savefig(ruta)
+        plt.close(fig)
+
+
 def graficar(nombre, t, ang, pwm, sims, e, mp, modelos, vueltas, metricas, estado, hinf, libre):
     fig = plt.figure(figsize=(16, 15.5))
     g = fig.add_gridspec(4, 2, height_ratios=[2.2, 1, 2.2, 2.4], hspace=0.42, wspace=0.22)
@@ -742,6 +765,9 @@ def main():
             fs.savefig(ruta_pdf, bbox_inches="tight")
             plt.close(fs)
             print(f"Guardado {ruta_pdf}")
+        if any(m["clave"] == "sin_tau_m" for m in modelos):
+            graficar_informe(t, ang, modelos, sims, f"{base}_informe.pdf")
+            print(f"Guardado {base}_informe.pdf (informe: medido vs ajustado con b efectivo)")
     if not args.sin_ventana:
         plt.show()
 
